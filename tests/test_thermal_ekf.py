@@ -5,14 +5,15 @@ import math
 
 import numpy as np
 import pytest
+from rasterio.transform import from_bounds
 
-from app.services import thermal_ekf
+from app.services import dem_source
 from app.services.thermal_ekf import (
     V_TAN,
     W_SINK,
+    _find_ground_trigger,
     _fit_circle,
     _turn_direction,
-    _find_ground_trigger,
     estimate_centerline_ekf,
 )
 
@@ -62,6 +63,18 @@ def _make_synthetic_thermal(
     return coords, times, pressure_alts, truth
 
 
+def _flat_dem(elev):
+    """Constant-elevation WGS84 tile around the synthetic thermal: (arr, transform)."""
+    arr = np.full((100, 100), elev, dtype=np.float32)
+    return arr, from_bounds(9.4, 51.8, 9.6, 52.0, 100, 100)
+
+
+def _use_flat_dem(monkeypatch, elev):
+    """Replace the DEM fetch so no test touches the network or the DEM cache."""
+    arr, transform = _flat_dem(elev)
+    monkeypatch.setattr(dem_source, "get_dem_array", lambda bbox, res_m=30: (arr, transform, None))
+
+
 def _true_center_lonlat(truth, h):
     cx = truth["cx0"] + truth["s_x"] * (h - truth["h_bottom"])
     cy = truth["cy0"] + truth["s_y"] * (h - truth["h_bottom"])
@@ -98,13 +111,14 @@ class TestCircleFit:
 
 
 class TestGroundTrigger:
-    def test_flat_terrain_bisection(self, monkeypatch):
+    def test_flat_terrain_bisection(self):
         flat_elev = 650.0
-        monkeypatch.setattr(thermal_ekf, "_ground_elevation", lambda lon, lat: flat_elev)
+        arr, transform = _flat_dem(flat_elev)
 
         lon, lat, elev = _find_ground_trigger(
             cx_bottom=0.0, cy_bottom=0.0, s_x=0.3, s_y=-0.1, h_bottom=800.0,
             lon_ref=9.5, lat_ref=51.9, m_per_deg_lon=68000.0, m_per_deg_lat=111320.0,
+            arr=arr, transform=transform,
         )
         assert abs(elev - flat_elev) < 1.0
 
@@ -114,20 +128,22 @@ class TestGroundTrigger:
         assert abs(lon - expected_lon) < 1e-5
         assert abs(lat - expected_lat) < 1e-5
 
-    def test_no_dem_coverage_returns_none(self, monkeypatch):
-        monkeypatch.setattr(thermal_ekf, "_ground_elevation", lambda lon, lat: None)
+    def test_no_dem_coverage_returns_none(self):
+        arr, transform = _flat_dem(0.0)  # 0 is the DEM loader's nodata fill
         result = _find_ground_trigger(
             cx_bottom=0.0, cy_bottom=0.0, s_x=0.0, s_y=0.0, h_bottom=800.0,
             lon_ref=9.5, lat_ref=51.9, m_per_deg_lon=68000.0, m_per_deg_lat=111320.0,
+            arr=arr, transform=transform,
         )
         assert result is None
 
-    def test_terrain_never_reached_returns_none(self, monkeypatch):
+    def test_terrain_never_reached_returns_none(self):
         # Terrain sits below the segment bottom minus max_drop everywhere.
-        monkeypatch.setattr(thermal_ekf, "_ground_elevation", lambda lon, lat: -10000.0)
+        arr, transform = _flat_dem(650.0)
         result = _find_ground_trigger(
-            cx_bottom=0.0, cy_bottom=0.0, s_x=0.0, s_y=0.0, h_bottom=800.0,
+            cx_bottom=0.0, cy_bottom=0.0, s_x=0.0, s_y=0.0, h_bottom=2000.0,
             lon_ref=9.5, lat_ref=51.9, m_per_deg_lon=68000.0, m_per_deg_lat=111320.0,
+            arr=arr, transform=transform,
         )
         assert result is None
 
@@ -136,7 +152,7 @@ class TestEstimateCenterlineEkf:
     def test_recovers_trigger_point_on_flat_terrain(self, monkeypatch):
         coords, times, pressure_alts, truth = _make_synthetic_thermal()
         flat_elev = truth["h_bottom"] - 150.0
-        monkeypatch.setattr(thermal_ekf, "_ground_elevation", lambda lon, lat: flat_elev)
+        _use_flat_dem(monkeypatch, flat_elev)
 
         result = estimate_centerline_ekf(coords, times, pressure_alts, 0, len(coords) - 1)
 
@@ -153,7 +169,7 @@ class TestEstimateCenterlineEkf:
     def test_core_line_bottom_matches_truth(self, monkeypatch):
         coords, times, pressure_alts, truth = _make_synthetic_thermal()
         flat_elev = truth["h_bottom"] - 150.0
-        monkeypatch.setattr(thermal_ekf, "_ground_elevation", lambda lon, lat: flat_elev)
+        _use_flat_dem(monkeypatch, flat_elev)
 
         result = estimate_centerline_ekf(coords, times, pressure_alts, 0, len(coords) - 1)
 
@@ -185,7 +201,7 @@ class TestEstimateCenterlineEkf:
         """Vario update should be skippable when baro data is unavailable."""
         coords, times, _pressure_alts, truth = _make_synthetic_thermal()
         flat_elev = truth["h_bottom"] - 150.0
-        monkeypatch.setattr(thermal_ekf, "_ground_elevation", lambda lon, lat: flat_elev)
+        _use_flat_dem(monkeypatch, flat_elev)
 
         zero_pressure_alts = [0.0] * len(coords)
         result = estimate_centerline_ekf(coords, times, zero_pressure_alts, 0, len(coords) - 1)

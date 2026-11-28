@@ -107,12 +107,12 @@ class TestColormaps:
     def test_yellow_red_zero(self):
         t = np.array([0.0])
         rgba = _colormap_yellow_red(t)
-        np.testing.assert_allclose(rgba[0], [1.0, 1.0, 0.0, 0.0], atol=1e-5)  # yellow, transparent
+        np.testing.assert_allclose(rgba[0], [1.0, 0.4, 0.0, 0.0], atol=1e-5)  # orange, transparent
 
     def test_yellow_red_one(self):
         t = np.array([1.0])
         rgba = _colormap_yellow_red(t)
-        np.testing.assert_allclose(rgba[0], [1.0, 0.0, 0.0, 1.0], atol=1e-5)  # red, opaque
+        np.testing.assert_allclose(rgba[0], [1.0, 0.0, 0.4, 1.0], atol=1e-5)  # magenta, opaque
 
     def test_diverging_windward(self):
         t = np.array([-1.0])  # windward
