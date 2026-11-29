@@ -51,6 +51,7 @@ async def create_bookmark(body: CreateBookmarkRequest, x_owner_token: str = Head
     geojson = json.loads(track["geojson"])
     coords = geojson.get("geometry", {}).get("coordinates", [])
     times = geojson.get("properties", {}).get("times", [])
+    pressure_alts = geojson.get("properties", {}).get("pressure_alts")
 
     if not times:
         raise HTTPException(status_code=400, detail="Track has no timestamp data. Please re-upload.")
@@ -95,10 +96,10 @@ async def create_bookmark(body: CreateBookmarkRequest, x_owner_token: str = Head
         except Exception as e:  # never fail the bookmark over a weather hiccup
             logger.warning("Wind snapshot failed for bookmark: %s", e)
 
-    fixes_json = json.dumps({
-        "coords": seg_coords,
-        "times": seg_times,
-    })
+    fixes = {"coords": seg_coords, "times": seg_times}
+    if pressure_alts:  # the EKF vario update needs these when the bookmark is reopened
+        fixes["pressure_alts"] = pressure_alts[body.start_idx:body.end_idx + 1]
+    fixes_json = json.dumps(fixes)
 
     with get_db() as conn:
         cur = conn.execute(
@@ -188,7 +189,7 @@ async def get_bookmark(bookmark_id: int, x_owner_token: str = Header(default="")
     method = row["method"] or "linreg"
     try:
         if method == "ekf":
-            analysis = estimate_centerline_ekf(coords, times, None, 0, last)
+            analysis = estimate_centerline_ekf(coords, times, fixes.get("pressure_alts"), 0, last)
         else:
             analysis = analyze_thermal_segment(coords, times, 0, last)
         cross_section = thermal_cross_section(coords, times, 0, last)

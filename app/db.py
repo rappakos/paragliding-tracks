@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     end_time TEXT NOT NULL,
     start_idx INTEGER NOT NULL,            -- provenance only
     end_idx INTEGER NOT NULL,
-    fixes TEXT NOT NULL,                   -- JSON {"coords":[[lon,lat,alt],...],"times":[epoch,...]}
+    fixes TEXT NOT NULL,                   -- JSON: coords, times, pressure_alts (optional)
     weather TEXT,                          -- JSON {"lat","lon","when","wind":{...}} or NULL
     altitude_gain REAL,                    -- denormalized summary for fast grid
     n_turns REAL,
