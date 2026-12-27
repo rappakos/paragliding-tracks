@@ -186,11 +186,13 @@ async def get_bookmark(bookmark_id: int, x_owner_token: str = Header(default="")
 
     # Recompute on the stored subset (indices 0..N-1, NOT the original track indices)
     analysis = None
+    linear_fit = None  # shown next to an EKF result for comparison
     cross_section = None
     method = row["method"] or "linreg"
     try:
         if method == "ekf":
             analysis = estimate_centerline_ekf(coords, times, fixes.get("pressure_alts"), 0, last)
+            linear_fit = analyze_thermal_segment(coords, times, 0, last)
         else:
             analysis = analyze_thermal_segment(coords, times, 0, last)
         cross_section = thermal_cross_section(coords, times, 0, last)
@@ -208,6 +210,7 @@ async def get_bookmark(bookmark_id: int, x_owner_token: str = Header(default="")
         "method": method,
         "fixes": fixes,
         "analysis": analysis,
+        "linear_fit": linear_fit,
         "cross_section": cross_section,
         "weather": json.loads(row["weather"]) if row["weather"] else None,
     }

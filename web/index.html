@@ -1210,7 +1210,16 @@
         center: [CENTER_LON, CENTER_LAT],
         zoom: 12,
       });
-      detailMap.on("load", () => { addAnalysisLayers(detailMap); detailMap._ready = true; });
+      detailMap.on("load", () => {
+        addAnalysisLayers(detailMap);
+        detailMap.addSource("linear-line-source", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+        detailMap.addLayer({ id: "linear-line-layer", type: "line", source: "linear-line-source",
+          paint: { "line-color": "#0f766e", "line-width": 2.5 } });
+        detailMap.addSource("linear-trigger-source", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+        detailMap.addLayer({ id: "linear-trigger-layer", type: "circle", source: "linear-trigger-source",
+          paint: { "circle-radius": 6, "circle-color": "#0f766e", "circle-stroke-color": "#fff", "circle-stroke-width": 1.5 } });
+        detailMap._ready = true;
+      });
       return detailMap;
     }
 
@@ -1328,6 +1337,9 @@
       const alts = coords.map((c) => c[2] || 0);
       const a = data.analysis;
 
+      // Linear fit, only sent when the bookmark's own method is EKF
+      const lin = data.linear_fit;
+
       // Panel 1 — map segment + core line + trigger point
       const m = ensureDetailMap();
       const drawSeg = () => {
@@ -1336,6 +1348,12 @@
         m.getSource("trigger-point-source").setData(
           a && a.trigger_point
             ? { type: "Feature", geometry: { type: "Point", coordinates: a.trigger_point } }
+            : { type: "FeatureCollection", features: [] }
+        );
+        m.getSource("linear-line-source").setData(lin ? lin.core_line : { type: "FeatureCollection", features: [] });
+        m.getSource("linear-trigger-source").setData(
+          lin && lin.trigger_point
+            ? { type: "Feature", geometry: { type: "Point", coordinates: lin.trigger_point } }
             : { type: "FeatureCollection", features: [] }
         );
         let minLon = Infinity, minLat = Infinity, maxLon = -Infinity, maxLat = -Infinity;
@@ -1365,6 +1383,10 @@
       } else {
         rows.push(["Method", data.method === "ekf" ? "EKF" : "LinReg"]);
         rows.push(["Analysis", "unavailable (segment too short/flat)"]);
+      }
+      if (lin) {
+        rows.push(["LinReg drift (teal)", lin.drift_speed.toFixed(1) + " m/s @ " + Math.round(lin.drift_bearing) + "°"]);
+        if (lin.ground_elevation != null) rows.push(["LinReg ground elev.", Math.round(lin.ground_elevation) + " m"]);
       }
       rows.push(["Duration", fmtDuration(times)]);
       rows.push(["Fixes", coords.length]);

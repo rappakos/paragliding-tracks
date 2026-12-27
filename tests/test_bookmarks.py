@@ -44,3 +44,4 @@ async def test_reopened_ekf_bookmark_matches_track_analysis(tmp_path, monkeypatc
 
     expected = estimate_centerline_ekf(coords, times, pressure_alts, start, end)
     assert reopened["analysis"] == expected
+    assert reopened["linear_fit"]["core_line"]["properties"]["type"] == "thermal_core"
