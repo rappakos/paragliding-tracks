@@ -143,7 +143,7 @@ class TestGroundTrigger:
         result = _find_ground_trigger(
             cx_bottom=0.0, cy_bottom=0.0, s_x=0.0, s_y=0.0, h_bottom=2000.0,
             lon_ref=9.5, lat_ref=51.9, m_per_deg_lon=68000.0, m_per_deg_lat=111320.0,
-            arr=arr, transform=transform,
+            arr=arr, transform=transform, max_drop=800.0,
         )
         assert result is None
 
@@ -206,3 +206,26 @@ class TestEstimateCenterlineEkf:
         zero_pressure_alts = [0.0] * len(coords)
         result = estimate_centerline_ekf(coords, times, zero_pressure_alts, 0, len(coords) - 1)
         assert result["trigger_point"] is not None
+
+
+def _flat_tile(ground: float):
+    from rasterio.transform import from_bounds
+
+    return np.full((100, 100), ground), from_bounds(9.9, 50.9, 10.1, 51.1, 100, 100)
+
+
+@pytest.mark.parametrize("drop", [300.0, 850.0, 1800.0])
+def test_ground_trigger_reaches_deep_terrain(drop):
+    arr, transform = _flat_tile(200.0)
+    result = _find_ground_trigger(0, 0, 0.5, 0.0, 200.0 + drop, 10.0, 51.0, 70000.0, 111320.0,
+                                  arr, transform)
+    assert result is not None
+    lon, _lat, elev = result
+    assert elev == 200.0
+    assert lon == pytest.approx(10.0 - 0.5 * drop / 70000.0, abs=1e-5)
+
+
+def test_ground_trigger_none_when_line_leaves_tile():
+    arr, transform = _flat_tile(200.0)
+    assert _find_ground_trigger(0, 0, 10.0, 0.0, 1800.0, 10.0, 51.0, 70000.0, 111320.0,
+                                arr, transform) is None

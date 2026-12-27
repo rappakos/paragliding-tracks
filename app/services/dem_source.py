@@ -9,7 +9,6 @@ from __future__ import annotations
 import io
 import logging
 import os
-import tempfile
 from typing import Tuple
 
 import numpy as np
@@ -22,6 +21,10 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 BBox = Tuple[float, float, float, float]  # W, S, E, N
+
+
+class DemUnavailable(Exception):
+    """No usable terrain data. The message is shown to the user, so it must not hold the API key."""
 
 
 def _quantise_bbox(bbox: BBox, step: float = 0.01) -> BBox:
@@ -46,68 +49,57 @@ def get_dem_array(bbox: BBox, res_m: int = 30) -> Tuple[np.ndarray, rasterio.tra
 
     cached = dem_cache.get(cache_key)
     if cached is not None:
-        logger.debug("DEM cache hit for %s", qbbox)
-        return _load_geotiff_bytes(cached)
+        try:
+            result = _load_geotiff_bytes(cached)
+            logger.debug("DEM cache hit for %s", qbbox)
+            return result
+        except DemUnavailable:
+            logger.warning("Discarding unusable cached DEM for %s", qbbox)
+            dem_cache.delete(cache_key)
 
     path = _cache_path(qbbox)
     if os.path.exists(path):
         with open(path, "rb") as f:
             data = f.read()
-        dem_cache.set(cache_key, data)
-        return _load_geotiff_bytes(data)
+        try:
+            result = _load_geotiff_bytes(data)
+            dem_cache.set(cache_key, data)
+            return result
+        except DemUnavailable:
+            logger.warning("Discarding unusable DEM file %s", path)
+            os.remove(path)
 
     logger.info("Fetching DEM for bbox %s …", qbbox)
-    data = _fetch_dem(bbox, res_m)
+    data = _fetch_opentopography(*bbox)
+    result = _load_geotiff_bytes(data)  # validate before anything is cached
     with open(path, "wb") as f:
         f.write(data)
     dem_cache.set(cache_key, data)
-    return _load_geotiff_bytes(data)
+    return result
 
 
 def _load_geotiff_bytes(data: bytes) -> Tuple[np.ndarray, rasterio.transform.Affine, "rasterio.crs.CRS"]:
-    with rasterio.open(io.BytesIO(data)) as ds:
-        arr = ds.read(1).astype(np.float32)
-        nodata = ds.nodata
-        if nodata is not None:
-            arr[arr == nodata] = 0.0
-        arr = np.nan_to_num(arr, nan=0.0)
-        return arr, ds.transform, ds.crs
-
-
-def _fetch_dem(bbox: BBox, res_m: int) -> bytes:
-    """Fetch DEM and return as WGS84 GeoTIFF bytes. Tries OpenTopography first, then py3dep, then synthetic."""
-    tmppath = _fetch_dem_source(bbox, res_m)
-
-    with open(tmppath, "rb") as f:
-        data = f.read()
-    os.unlink(tmppath)
-    return data
-
-
-def _fetch_dem_source(bbox: BBox, res_m: int) -> str:
-    """Try OpenTopography API, then py3dep, then synthetic fallback. Returns path to GeoTIFF."""
-    west, south, east, north = bbox
-
-    # 1. OpenTopography Copernicus GLO-30
-    if settings.opentopography_api_key:
-        try:
-            return _fetch_opentopography(west, south, east, north)
-        except Exception as exc:
-            logger.warning("OpenTopography fetch failed (%s); trying py3dep.", exc)
-
-    # 2. py3dep (US 3DEP)
     try:
-        return _fetch_py3dep(bbox, res_m)
-    except Exception as exc:
-        logger.warning("py3dep fetch failed (%s); using synthetic DEM.", exc)
+        with rasterio.open(io.BytesIO(data)) as ds:
+            arr = ds.read(1).astype(np.float32)
+            nodata, transform, crs = ds.nodata, ds.transform, ds.crs
+    except rasterio.errors.RasterioError as exc:
+        raise DemUnavailable("Terrain data unavailable: the download is not a GeoTIFF.") from exc
 
-    # 3. Synthetic fallback
-    return _make_synthetic_dem(bbox, res_m)
+    if nodata is not None:
+        arr[arr == nodata] = 0.0
+    arr = np.nan_to_num(arr, nan=0.0)
+    if not np.any(arr):
+        raise DemUnavailable("Terrain data unavailable: the elevation tile is empty.")
+    return arr, transform, crs
 
 
-def _fetch_opentopography(west: float, south: float, east: float, north: float) -> str:
-    """Fetch Copernicus GLO-30 DEM from OpenTopography REST API. Returns path to temp GeoTIFF."""
+def _fetch_opentopography(west: float, south: float, east: float, north: float) -> bytes:
+    """Fetch Copernicus GLO-30 DEM from the OpenTopography REST API as GeoTIFF bytes."""
     import httpx
+
+    if not settings.opentopography_api_key:
+        raise DemUnavailable("Terrain data unavailable: OPENTOPOGRAPHY_API_KEY is not set.")
 
     url = "https://portal.opentopography.org/API/globaldem"
     params = {
@@ -120,66 +112,18 @@ def _fetch_opentopography(west: float, south: float, east: float, north: float) 
         "API_Key": settings.opentopography_api_key,
     }
     logger.info("Fetching Copernicus GLO-30 from OpenTopography (%s, %s, %s, %s)", west, south, east, north)
-    with httpx.Client(timeout=60.0) as client:
-        resp = client.get(url, params=params)
-        resp.raise_for_status()
-
-    with tempfile.NamedTemporaryFile(suffix=".tif", delete=False) as tmp:
-        tmp.write(resp.content)
-        return tmp.name
-
-
-def _fetch_py3dep(bbox: BBox, res_m: int) -> str:
-    """Fetch DEM via py3dep (USGS 3DEP). Returns path to temp GeoTIFF."""
-    import py3dep
-    from rasterio.crs import CRS
-    from rasterio.transform import from_bounds
-
-    west, south, east, north = bbox
-    dem = py3dep.get_dem((west, south, east, north), resolution=res_m, crs="EPSG:4326")
-    arr = dem.values.astype(np.float32)
-    src_crs = CRS.from_epsg(4326)
-    h, w = arr.shape
-    transform_4326 = from_bounds(west, south, east, north, w, h)
-
-    with tempfile.NamedTemporaryFile(suffix=".tif", delete=False) as tmp:
-        tmppath = tmp.name
-    with rasterio.open(
-        tmppath, "w", driver="GTiff",
-        height=h, width=w, count=1, dtype=np.float32,
-        crs=src_crs, transform=transform_4326,
-    ) as dst:
-        dst.write(arr, 1)
-    return tmppath
-
-
-def _make_synthetic_dem(bbox: BBox, res_m: int) -> str:
-    """Create a flat synthetic DEM for testing when py3dep is unavailable."""
-    from rasterio.crs import CRS
-    from rasterio.transform import from_bounds
-
-    west, south, east, north = bbox
-    # Approximate grid size based on ~res_m per pixel at this latitude
-    lat_m = 111_000  # m per degree latitude
-    lon_m = 111_000 * np.cos(np.radians((south + north) / 2))
-    h = max(10, int((north - south) * lat_m / res_m))
-    w = max(10, int((east - west) * lon_m / res_m))
-
-    # Small rolling hills for visual interest
-    x = np.linspace(0, 2 * np.pi, w)
-    y = np.linspace(0, 2 * np.pi, h)
-    xx, yy = np.meshgrid(x, y)
-    arr = (100 + 20 * np.sin(xx) * np.cos(yy)).astype(np.float32)
-
-    src_crs = CRS.from_epsg(4326)
-    transform = from_bounds(west, south, east, north, w, h)
-
-    with tempfile.NamedTemporaryFile(suffix=".tif", delete=False) as tmp:
-        tmppath = tmp.name
-    with rasterio.open(
-        tmppath, "w", driver="GTiff",
-        height=h, width=w, count=1, dtype=np.float32,
-        crs=src_crs, transform=transform,
-    ) as dst:
-        dst.write(arr, 1)
-    return tmppath
+    # httpx error messages include the full URL with the key: report only the status
+    # or error type, and drop the original exception from the traceback.
+    try:
+        with httpx.Client(timeout=60.0) as client:
+            resp = client.get(url, params=params)
+            resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        raise DemUnavailable(
+            f"Terrain data unavailable: OpenTopography returned HTTP {exc.response.status_code}."
+        ) from None
+    except httpx.HTTPError as exc:
+        raise DemUnavailable(
+            f"Terrain data unavailable: OpenTopography request failed ({type(exc).__name__})."
+        ) from None
+    return resp.content

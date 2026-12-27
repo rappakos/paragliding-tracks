@@ -35,6 +35,9 @@ covariance-propagated uncertainty ellipse, and the altitude tapering of `w` near
 the surface mentioned in §8 — the tapering is specifically what would resolve
 steep-lean cases like bookmark 7's.
 
+The ground search now marches down up to 2000 m below the lowest fix and takes the first
+terrain crossing (it was 800 m), so the bookmark 7 result above may no longer hold.
+
 ---
 
 ## 1. Coordinate frame

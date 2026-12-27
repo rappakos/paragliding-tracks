@@ -10,6 +10,7 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
 from app.db import get_db
+from app.services.dem_source import DemUnavailable
 from app.services.thermal_analysis import analyze_thermal_segment, thermal_cross_section
 from app.services.thermal_ekf import estimate_centerline_ekf
 from app.services.wind import wind_state
@@ -75,7 +76,7 @@ async def create_bookmark(body: CreateBookmarkRequest, x_owner_token: str = Head
         altitude_gain = summary["altitude_gain"]
         n_turns = summary["n_turns"]
         avg_climb_rate = summary["avg_climb_rate"]
-    except ValueError as e:
+    except (ValueError, DemUnavailable) as e:
         logger.info("Bookmark summary skipped (%s)", e)
 
     # Wind snapshot at the segment's mean location and middle timestamp (frozen at create time)
@@ -143,7 +144,7 @@ async def list_bookmarks(x_owner_token: str = Header(default="")):
     with get_db() as conn:
         rows = conn.execute(
             """SELECT id, track_id, track_filename, name, start_time, end_time,
-                      altitude_gain, n_turns, avg_climb_rate, created_at
+                      altitude_gain, n_turns, avg_climb_rate, method, created_at
                FROM bookmarks WHERE owner_token = ? ORDER BY created_at DESC""",
             (x_owner_token,),
         ).fetchall()

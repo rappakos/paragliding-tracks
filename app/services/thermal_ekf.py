@@ -14,12 +14,9 @@ is already fully wind-independent and self-contained.
 """
 from __future__ import annotations
 
-import logging
 import math
 
 import numpy as np
-
-logger = logging.getLogger(__name__)
 
 # State vector index (EKF_MODEL.md §2): [C_x, C_y, s_x, s_y, phi, R, w, h]
 C_X, C_Y, S_X, S_Y, PHI, R, W, H = range(8)
@@ -43,6 +40,12 @@ R2_MAT = np.array([[SIGMA_VARIO**2]])
 
 _MIN_FIXES = 10
 _INIT_WINDOW = 40   # fixes near the top of the segment used for circle-fit init
+
+# Ground trigger search below the lowest fix
+_MAX_DROP = 2000.0   # m
+_SEARCH_STEP = 25.0  # height step of the march down to the first terrain crossing, m
+_DEM_PAD = 0.02      # degrees around the segment and the search path
+_MAX_REACH = 0.1     # degrees the DEM bbox may extend beyond the segment
 
 
 # ── Local frame (matches thermal_analysis.py's convention) ──
@@ -219,10 +222,12 @@ def _run_filter(x_local: np.ndarray, y_local: np.ndarray, alts: np.ndarray,
 # ── Ground trigger (EKF_MODEL.md §8, without covariance propagation) ──
 
 def _sample_elevation(arr: np.ndarray, transform, lon: float, lat: float) -> float | None:
-    """Sample elevation from a pre-loaded DEM array at (lon, lat)."""
+    """Sample elevation from a pre-loaded DEM array at (lon, lat). None outside the tile."""
     col, row = ~transform * (lon, lat)
-    row = max(0, min(int(round(row)), arr.shape[0] - 1))
-    col = max(0, min(int(round(col)), arr.shape[1] - 1))
+    if not (0 <= col <= arr.shape[1] and 0 <= row <= arr.shape[0]):
+        return None
+    row = min(int(round(row)), arr.shape[0] - 1)
+    col = min(int(round(col)), arr.shape[1] - 1)
     elev = float(arr[row, col])
     return elev if elev > 0 else None
 
@@ -231,11 +236,12 @@ def _find_ground_trigger(cx_bottom: float, cy_bottom: float, s_x: float, s_y: fl
                           h_bottom: float, lon_ref: float, lat_ref: float,
                           m_per_deg_lon: float, m_per_deg_lat: float,
                           arr: np.ndarray, transform,
-                          max_drop: float = 800.0, tol: float = 1.0, max_iter: int = 40):
-    """Extrapolate C(h) = C_bottom + s*(h - h_bottom) below h_bottom and bisect
-    for h_g such that h_g == DEM(C(h_g)). Returns (lon, lat, ground_elev) or None.
+                          max_drop: float = _MAX_DROP, tol: float = 1.0, max_iter: int = 40):
+    """Extrapolate C(h) = C_bottom + s*(h - h_bottom) below h_bottom, march down to
+    the first point at or below terrain and bisect that step for h_g such that
+    h_g == DEM(C(h_g)). Returns (lon, lat, ground_elev) or None.
 
-    ``arr`` and ``transform`` are a pre-loaded DEM tile covering the bisection
+    ``arr`` and ``transform`` are a pre-loaded DEM tile covering the search
     path; pass the result of a single ``get_dem_array`` call from the caller."""
 
     def center_at(h: float):
@@ -253,13 +259,21 @@ def _find_ground_trigger(cx_bottom: float, cy_bottom: float, s_x: float, s_y: fl
         # Segment bottom is already at/below terrain — use it directly.
         return lon_hi, lat_hi, float(elev_hi)
 
-    h_lo = h_bottom - max_drop
-    lon_lo, lat_lo = center_at(h_lo)
-    elev_lo = _sample_elevation(arr, transform, lon_lo, lat_lo)
-    if elev_lo is None or h_lo > elev_lo:
-        return None  # terrain doesn't rise into the extrapolated line within max_drop
+    # March rather than test only the far end: a long line can cross a ridge and
+    # come out again, and the crossing nearest the climb is the one that counts.
+    lo, hi = None, h_bottom
+    for i in range(1, math.ceil(max_drop / _SEARCH_STEP) + 1):
+        h = h_bottom - min(i * _SEARCH_STEP, max_drop)
+        elev = _sample_elevation(arr, transform, *center_at(h))
+        if elev is None:
+            return None
+        if h <= elev:
+            lo = h
+            break
+        hi = h
+    if lo is None:
+        return None  # no terrain within max_drop
 
-    lo, hi = h_lo, h_bottom
     for _ in range(max_iter):
         mid = 0.5 * (lo + hi)
         lon_m, lat_m = center_at(mid)
@@ -331,27 +345,28 @@ def estimate_centerline_ekf(
 
     x_bottom, h_bottom = xs_arr[-1], heights_arr[-1]
 
-    # Fetch DEM once for the whole segment (covers the bisection path without
-    # re-fetching per bisection step; reuses the cache key from the overlay).
-    dem_arr = dem_transform = None
-    try:
-        from app.services.dem_source import get_dem_array
-        _pad = 0.02
-        seg_bbox = (
-            float(lons.min()) - _pad, float(lats.min()) - _pad,
-            float(lons.max()) + _pad, float(lats.max()) + _pad,
-        )
-        dem_arr, dem_transform, _ = get_dem_array(seg_bbox, res_m=30)
-    except Exception as _exc:
-        logger.warning("DEM fetch failed for segment bbox: %s", _exc)
+    # Fetch DEM once, covering the segment and the path the ground search follows.
+    from app.services.dem_source import get_dem_array
 
-    trigger = None
-    if dem_arr is not None:
-        trigger = _find_ground_trigger(
-            x_bottom[C_X], x_bottom[C_Y], x_bottom[S_X], x_bottom[S_Y], h_bottom,
-            lon_ref, lat_ref, m_per_deg_lon, m_per_deg_lat,
-            dem_arr, dem_transform,
-        )
+    end_lon, end_lat = _from_local_xy(
+        x_bottom[C_X] - x_bottom[S_X] * _MAX_DROP, x_bottom[C_Y] - x_bottom[S_Y] * _MAX_DROP,
+        lon_ref, lat_ref, m_per_deg_lon, m_per_deg_lat,
+    )
+    west, east = float(lons.min()), float(lons.max())
+    south, north = float(lats.min()), float(lats.max())
+    bbox = (
+        min(west, max(float(end_lon), west - _MAX_REACH)) - _DEM_PAD,
+        min(south, max(float(end_lat), south - _MAX_REACH)) - _DEM_PAD,
+        max(east, min(float(end_lon), east + _MAX_REACH)) + _DEM_PAD,
+        max(north, min(float(end_lat), north + _MAX_REACH)) + _DEM_PAD,
+    )
+    dem_arr, dem_transform, _ = get_dem_array(bbox, res_m=30)
+
+    trigger = _find_ground_trigger(
+        x_bottom[C_X], x_bottom[C_Y], x_bottom[S_X], x_bottom[S_Y], h_bottom,
+        lon_ref, lat_ref, m_per_deg_lon, m_per_deg_lat,
+        dem_arr, dem_transform,
+    )
 
     core_coords = []
     if trigger is not None:

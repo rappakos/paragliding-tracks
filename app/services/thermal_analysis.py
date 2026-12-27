@@ -87,20 +87,16 @@ def analyze_thermal_segment(
 
     # Extrapolate core line to ground level using DEM.
     # Fetch once for the whole segment bbox so repeated analyses reuse the cache.
-    ground_elevation: float | None = None
-    try:
-        from app.services.dem_source import get_dem_array
-        _pad = 0.02
-        _seg_bbox = (
-            float(lons.min()) - _pad, float(lats.min()) - _pad,
-            float(lons.max()) + _pad, float(lats.max()) + _pad,
-        )
-        _dem_arr, _dem_transform, _ = get_dem_array(_seg_bbox, res_m=30)
-        ground_elevation = _sample_elevation(_dem_arr, _dem_transform,
-                                             float(lon_bottom), float(lat_bottom))
-    except Exception as _exc:
-        logger.warning("DEM fetch failed, falling back to point lookup: %s", _exc)
-        ground_elevation = _get_ground_elevation(float(lon_bottom), float(lat_bottom))
+    from app.services.dem_source import get_dem_array
+
+    _pad = 0.02
+    _seg_bbox = (
+        float(lons.min()) - _pad, float(lats.min()) - _pad,
+        float(lons.max()) + _pad, float(lats.max()) + _pad,
+    )
+    _dem_arr, _dem_transform, _ = get_dem_array(_seg_bbox, res_m=30)
+    ground_elevation = _sample_elevation(_dem_arr, _dem_transform,
+                                         float(lon_bottom), float(lat_bottom))
     if ground_elevation is not None and ground_elevation < alt_min:
         # Extrapolate the regression line down to ground level
         x_ground = np.polyval(coeff_x, ground_elevation)
@@ -350,27 +346,3 @@ def _sample_elevation(arr: np.ndarray, transform, lon: float, lat: float) -> flo
     col = max(0, min(col, arr.shape[1] - 1))
     elev = float(arr[row, col])
     return elev if elev > 0 else None
-
-
-def _get_ground_elevation(lon: float, lat: float) -> float | None:
-    """Look up terrain elevation at a point using the DEM service."""
-    try:
-        from app.services.dem_source import get_dem_array
-
-        # Bbox must be larger than the quantisation step (0.01) in dem_source
-        delta = 0.015
-        bbox = (lon - delta, lat - delta, lon + delta, lat + delta)
-        arr, transform, _crs = get_dem_array(bbox, res_m=30)
-
-        # Sample elevation at the point using the affine transform
-        col, row = ~transform * (lon, lat)
-        row, col = int(round(row)), int(round(col))
-        row = max(0, min(row, arr.shape[0] - 1))
-        col = max(0, min(col, arr.shape[1] - 1))
-        elev = float(arr[row, col])
-        if elev <= 0:
-            return None
-        return elev
-    except Exception as exc:
-        logger.warning("DEM lookup failed at (%.5f, %.5f): %s", lon, lat, exc)
-        return None

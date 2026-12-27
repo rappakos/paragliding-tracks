@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
@@ -11,8 +10,6 @@ from app.config import settings
 from app.services.dem_source import get_dem_array, _quantise_bbox
 from app.services.triangulation import get_normals_cached
 from app.models.schemas import NormalsResponse
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/dem", tags=["dem"])
 
@@ -37,11 +34,7 @@ async def get_dem_endpoint(
         bbox = settings.default_bbox
     bb = _parse_bbox(bbox)
 
-    try:
-        dem_arr, transform, crs = get_dem_array(bb, res)
-    except Exception as exc:
-        logger.error("DEM fetch failed: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+    dem_arr, transform, crs = get_dem_array(bb, res)
 
     # Simple hillshade for visual confirmation
     import numpy as np
@@ -82,11 +75,7 @@ async def get_normals_endpoint(
         bbox = settings.default_bbox
     bb = _parse_bbox(bbox)
 
-    try:
-        dem_arr, transform, crs = get_dem_array(bb)
-    except Exception as exc:
-        logger.error("DEM fetch failed: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+    dem_arr, transform, crs = get_dem_array(bb)
 
     qbbox = _quantise_bbox(bb)
     normals = get_normals_cached(("normals_v2", qbbox), dem_arr, transform, crs)

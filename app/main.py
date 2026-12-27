@@ -6,14 +6,17 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 import os
 
 from app.config import settings
 from app.db import init_db
 from app.routers import dem, weather, overlays, igc, bookmarks
+from app.services.dem_source import DemUnavailable
 
 logging.basicConfig(level=settings.log_level)
+# httpx logs every request URL at INFO, and the OpenTopography URL contains the API key.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 @asynccontextmanager
@@ -42,6 +45,12 @@ app.include_router(weather.router)
 app.include_router(overlays.router)
 app.include_router(igc.router)
 app.include_router(bookmarks.router)
+
+
+@app.exception_handler(DemUnavailable)
+async def dem_unavailable(request, exc: DemUnavailable):
+    logging.getLogger(__name__).error("%s", exc)
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
 @app.get("/health")
