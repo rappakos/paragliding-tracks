@@ -16,16 +16,26 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
-def count_turns(x: np.ndarray, y: np.ndarray) -> float:
-    """Full circles flown, from the net change of ground-track heading.
+_MIN_CIRCLING_SPEED = 4.0  # m/s relative to the drifting air, well below any airspeed
 
-    Needs no assumed thermal centre. Turns in opposite directions cancel.
+
+def count_turns(x: np.ndarray, y: np.ndarray, t: np.ndarray) -> float:
+    """Full circles flown, from the net change of heading relative to the drifting air.
+
+    The ground velocities of a circling pilot lie on a circle around the drift
+    velocity, so the turns are counted around the centre of that circle. Needs no
+    assumed thermal centre. Turns in opposite directions cancel.
     """
-    dx, dy = np.diff(x), np.diff(y)
-    moving = (dx != 0) | (dy != 0)  # a repeated position has no heading
-    if moving.sum() < 2:
+    t, first = np.unique(t, return_index=True)  # several fixes can share a second
+    if len(t) < 4:
         return 0.0
-    heading = np.unwrap(np.arctan2(dy[moving], dx[moving]))
+    vx, vy = np.diff(x[first]) / np.diff(t), np.diff(y[first]) / np.diff(t)
+    A = np.column_stack([vx, vy, np.ones_like(vx)])
+    (d, e, f), *_ = np.linalg.lstsq(A, vx**2 + vy**2, rcond=None)
+    drift_x, drift_y = d / 2, e / 2
+    if f + drift_x**2 + drift_y**2 < _MIN_CIRCLING_SPEED**2:
+        drift_x = drift_y = 0.0  # straight flight: the circle is only position noise
+    heading = np.unwrap(np.arctan2(vy - drift_y, vx - drift_x))
     return float(abs(heading[-1] - heading[0]) / (2 * math.pi))
 
 
@@ -48,7 +58,7 @@ def analyze_thermal_segment(
             core_line: GeoJSON Feature (LineString) from ground to top
             avg_climb_rate: average climb rate in m/s
             altitude_gain: total altitude gained in m
-            n_turns: full turns, from the ground-track heading
+            n_turns: full turns, from the heading relative to the drifting air
             drift_bearing: drift direction in degrees (0=N, clockwise)
             drift_speed: drift speed in m/s (horizontal)
     """
@@ -144,7 +154,7 @@ def analyze_thermal_segment(
     duration = ts[-1] - ts[0]
     avg_climb_rate = altitude_gain / duration if duration > 0 else 0.0
 
-    n_turns = count_turns(x, y)
+    n_turns = count_turns(x, y, ts)
 
     # ── Drift vector ──
     drift_x = x_top - x_bottom  # meters east

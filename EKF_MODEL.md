@@ -265,7 +265,8 @@ function run(track, x0, P0):
 
 ## 7. Initialization (top of track)
 
-Fit a drifting circle to the last 40 s (at least 10 fixes):
+Fit a drifting circle to the last 40 s (at least 10 fixes), or the last 100 s if 40 s
+hold less than a full turn:
 
 ```
 p(t) = c + v·t + a·cos(ω·t) + b·sin(ω·t)
@@ -273,14 +274,19 @@ p(t) = c + v·t + a·cos(ω·t) + b·sin(ω·t)
 
 `ω` by grid search, the rest by linear least squares. Then `(C_x, C_y) = c` at the
 top, `R = |a| ≈ |b|`, `σ` from the sense of `(a, b)`, `φ` from the last fix, `h`, `w`
-from the top, and `s = v / climb`.
+from the top, and `s = v / climb` with `|climb|` at least 0.5 m/s and its sign kept, so
+that the centre starts out moving with `v` also when the pilot sinks at the top.
+
+Below 0.6 turns drift and `ω` cannot be separated. Then a still circle with `s = 0` and
+`v_tan` = 9 m/s is used. This is good in weak wind, but off by about 20 m in 4 m/s drift.
 
 `v_tan = R·ω` is fitted per segment and then held fixed; the 9 m/s in §3 is only a
 typical value. The earlier still-circle fit with `s = 0` and fixed `v_tan` lost the
 thermal in strong drift, or started with a radius about twice too large and fell out of
 phase with the pilot.
 
-The reported turn count comes from the ground-track heading, not from `φ`.
+The reported turn count does not use `φ`. It comes from the heading relative to the drift
+velocity, which is the centre of a circle fitted to the ground velocities.
 
 Seed `P0` small on `C, R, φ`, larger on `s, w`.
 

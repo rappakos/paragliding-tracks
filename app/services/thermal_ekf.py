@@ -43,11 +43,12 @@ R2_MAT = np.array([[SIGMA_VARIO**2]])
 _MIN_FIXES = 10
 
 # Initial circle fit (EKF_MODEL.md §7)
-_INIT_SECONDS = 40.0               # span near the top of the segment
-_TURN_RATE_RANGE = (0.12, 0.7)     # rad/s: circle periods of about 9 to 52 s
+_INIT_SECONDS = (40.0, 100.0)      # spans near the top; the longer one for slow circles
+_MIN_INIT_TURNS = 0.6              # below this, drift and turn rate cannot be separated
+_TURN_RATE_RANGE = (0.06, 0.7)     # rad/s: circle periods of about 9 to 105 s
 _RADIUS_RANGE = (10.0, 150.0)      # m
 _AIRSPEED_RANGE = (6.0, 14.0)      # m/s
-_MIN_INIT_CLIMB = 0.5              # m/s, keeps the initial lean = drift / climb finite
+_MIN_INIT_CLIMB = 0.5              # m/s up or down, keeps the initial lean drift / climb finite
 
 # Ground trigger search below the lowest fix
 _MAX_DROP = 2000.0   # m
@@ -89,7 +90,10 @@ def _fit_drifting_circle(x: np.ndarray, y: np.ndarray, t: np.ndarray):
     """
     xy = np.column_stack([x, y])
     # Faster rotation than half a turn per fix cannot be told apart from slower.
-    nyquist = math.pi / float(np.median(np.diff(t)))
+    steps = np.diff(t)
+    if not (steps > 0).any():
+        raise ValueError("Segment has no usable timestamps.")
+    nyquist = math.pi / float(np.median(steps[steps > 0]))
     low, high = _TURN_RATE_RANGE
     best = None
     for omega in np.arange(low, max(min(high, nyquist), low) + 1e-9, 0.0025):
@@ -108,24 +112,40 @@ def _fit_drifting_circle(x: np.ndarray, y: np.ndarray, t: np.ndarray):
     return centre, velocity, radius, omega, sigma
 
 
+def _fit_still_circle(x: np.ndarray, y: np.ndarray):
+    """Kasa least-squares circle fit without drift, for short arcs where drift and
+    turn rate cannot be told apart. Returns (centre, radius, sigma)."""
+    A = np.column_stack([x, y, np.ones_like(x)])
+    (d, e, f), *_ = np.linalg.lstsq(A, x**2 + y**2, rcond=None)
+    centre = np.array([d / 2, e / 2])
+    radius = math.sqrt(max(f + centre @ centre, 1e-6))
+    angles = np.unwrap(np.arctan2(y - centre[1], x - centre[0]))
+    return centre, radius, 1.0 if angles[-1] >= angles[0] else -1.0
+
+
 def _init_state(x_local: np.ndarray, y_local: np.ndarray, alts: np.ndarray, times: np.ndarray):
     """Fit the top of the segment. Returns (x0, P0, sigma, v_tan)."""
     n = len(x_local)
-    start = int(np.searchsorted(times, times[-1] - _INIT_SECONDS))
-    start = max(0, min(start, n - _MIN_FIXES))
-    t = times[start:] - times[-1]
-
-    centre, velocity, radius, omega, sigma = _fit_drifting_circle(
-        x_local[start:], y_local[start:], t)
+    for seconds in _INIT_SECONDS:
+        start = int(np.searchsorted(times, times[-1] - seconds))
+        start = max(0, min(start, n - _MIN_FIXES))
+        t = times[start:] - times[-1]
+        centre, velocity, radius, omega, sigma = _fit_drifting_circle(
+            x_local[start:], y_local[start:], t)
+        # The drift is fitted separately, so radius * turn rate is the air-relative speed.
+        v_tan = float(np.clip(radius * omega, *_AIRSPEED_RANGE))
+        if omega * -t[0] >= 2 * math.pi:
+            break
+    if omega * -t[0] < _MIN_INIT_TURNS * 2 * math.pi:
+        centre, radius, sigma = _fit_still_circle(x_local[start:], y_local[start:])
+        velocity, v_tan = np.zeros(2), V_TAN
     radius = float(np.clip(radius, *_RADIUS_RANGE))
-    # The drift is fitted separately, so radius * turn rate is the air-relative speed.
-    v_tan = float(np.clip(radius * omega, *_AIRSPEED_RANGE))
 
     climb0 = (alts[-1] - alts[start]) / -t[0] if t[0] else 0.0
 
     x0 = np.zeros(N_STATES)
     x0[C_X], x0[C_Y] = centre
-    x0[S_X], x0[S_Y] = velocity / max(climb0, _MIN_INIT_CLIMB)
+    x0[S_X], x0[S_Y] = velocity / math.copysign(max(abs(climb0), _MIN_INIT_CLIMB), climb0)
     x0[PHI] = math.atan2(y_local[-1] - centre[1], x_local[-1] - centre[0])
     x0[R] = radius
     x0[W] = climb0 + W_SINK
@@ -412,7 +432,7 @@ def estimate_centerline_ekf(
     duration = float(ts[-1] - ts[0])
     avg_climb_rate = altitude_gain / duration if duration > 0 else 0.0
 
-    n_turns = count_turns(x_local, y_local)
+    n_turns = count_turns(x_local, y_local, ts)
 
     drift_x = float(x_bottom[S_X] * altitude_gain)
     drift_y = float(x_bottom[S_Y] * altitude_gain)

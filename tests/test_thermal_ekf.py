@@ -8,11 +8,14 @@ import pytest
 from rasterio.transform import from_bounds
 
 from app.services import dem_source
+from app.services.thermal_analysis import count_turns
 from app.services.thermal_ekf import (
     V_TAN,
     W_SINK,
     _find_ground_trigger,
     _fit_drifting_circle,
+    _init_state,
+    _run_filter,
     estimate_centerline_ekf,
 )
 
@@ -121,6 +124,58 @@ def test_keeps_track_in_drift_at_other_airspeeds(monkeypatch, airspeed, drift):
         assert _lonlat_dist_m(lon, lat, 9.5 + true_cx / m_lon, 51.9, m_lon, 111320.0) < 5.0
     assert result["n_turns"] == pytest.approx(airspeed / radius * t[-1] / (2 * math.pi), abs=0.3)
     assert result["drift_speed"] == pytest.approx(drift, abs=0.2)
+
+
+def _circling(t, drift, radius=30.0, airspeed=9.0, noise=0.0, seed=0):
+    rng = np.random.default_rng(seed)
+    x = drift * t + radius * np.cos(airspeed / radius * t) + rng.normal(0, noise, len(t))
+    y = radius * np.sin(airspeed / radius * t) + rng.normal(0, noise, len(t))
+    return x, y
+
+
+class TestCountTurns:
+    @pytest.mark.parametrize("dt", [1.0, 8.0])
+    @pytest.mark.parametrize("drift", [0.0, 4.0, 8.0, 9.0, 12.0])
+    def test_independent_of_drift(self, drift, dt):
+        t = np.arange(0.0, 200.0, dt)
+        x, y = _circling(t, drift, noise=1.0)
+        assert count_turns(x, y, t) == pytest.approx(0.3 * t[-1] / (2 * math.pi), abs=0.5)
+
+    def test_straight_flight_has_no_turns(self):
+        t = np.arange(200.0)
+        noise = np.random.default_rng(0).normal(0, 1.5, (2, 200))
+        assert count_turns(9 * t + noise[0], 2 * t + noise[1], t) < 0.3
+
+
+def test_several_fixes_per_second(monkeypatch):
+    _use_flat_dem(monkeypatch, 100.0)
+    t = np.arange(0.0, 100.0, 0.5)
+    x, y = _circling(t, 4.0)
+    m_lon = 111320.0 * math.cos(math.radians(51.9))
+    coords = [[9.5 + a / m_lon, 51.9 + b / 111320.0, 600.0 + 2 * s] for a, b, s in zip(x, y, t)]
+    result = estimate_centerline_ekf(coords, list(np.floor(t)), None, 0, len(t) - 1)
+    assert result["n_turns"] == pytest.approx(0.3 * t[-1] / (2 * math.pi), abs=0.3)
+    with pytest.raises(ValueError, match="timestamps"):
+        estimate_centerline_ekf(coords, [0.0] * len(t), None, 0, len(t) - 1)
+
+
+@pytest.mark.parametrize(("n", "radius", "drift", "top_climb"), [
+    (200, 30.0, 5.0, -1.0),   # sinking while still circling at the top
+    (10, 30.0, 0.0, 2.0),     # less than half a turn
+    (240, 100.0, 0.0, 2.0),   # 70 s per circle
+    (240, 100.0, 4.0, 2.0),
+])
+def test_start_leads_to_the_true_centre(n, radius, drift, top_climb):
+    t = np.arange(float(n))
+    climb = np.where(t < n - 45, 2.0, top_climb)
+    alts = 600.0 + np.concatenate([[0.0], np.cumsum(climb[:-1])])
+    errors = []
+    for seed in range(5):
+        x, y = _circling(t, drift, radius, noise=1.0, seed=seed)
+        x0, P0, sigma, v_tan = _init_state(x, y, alts, t)
+        xs, _Ps, _h = _run_filter(x, y, alts, t, alts, x0, P0, sigma, v_tan)
+        errors.append(math.hypot(xs[-1][0], xs[-1][1]))
+    assert np.median(errors) < 5.0
 
 
 class TestGroundTrigger:
