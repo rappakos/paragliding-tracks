@@ -18,12 +18,14 @@ import math
 
 import numpy as np
 
+from app.services.thermal_analysis import count_turns
+
 # State vector index (EKF_MODEL.md §2): [C_x, C_y, s_x, s_y, phi, R, w, h]
 C_X, C_Y, S_X, S_Y, PHI, R, W, H = range(8)
 N_STATES = 8
 
 # Model constants (EKF_MODEL.md §3)
-V_TAN = 9.0    # air-relative tangential speed, m/s
+V_TAN = 9.0    # typical air-relative tangential speed, m/s; fitted per segment
 W_SINK = 1.0   # air-relative sink rate, m/s
 
 # Process noise (diagonal of Q, scaled by |dt| each step). Tune q_s/q_R/q_w
@@ -39,7 +41,13 @@ R1_MAT = np.diag([SIGMA_XY**2, SIGMA_XY**2, SIGMA_Z**2])
 R2_MAT = np.array([[SIGMA_VARIO**2]])
 
 _MIN_FIXES = 10
-_INIT_WINDOW = 40   # fixes near the top of the segment used for circle-fit init
+
+# Initial circle fit (EKF_MODEL.md §7)
+_INIT_SECONDS = 40.0               # span near the top of the segment
+_TURN_RATE_RANGE = (0.12, 0.7)     # rad/s: circle periods of about 9 to 52 s
+_RADIUS_RANGE = (10.0, 150.0)      # m
+_AIRSPEED_RANGE = (6.0, 14.0)      # m/s
+_MIN_INIT_CLIMB = 0.5              # m/s, keeps the initial lean = drift / climb finite
 
 # Ground trigger search below the lowest fix
 _MAX_DROP = 2000.0   # m
@@ -68,60 +76,74 @@ def _wrap_to_pi(angle: float) -> float:
     return (angle + math.pi) % (2 * math.pi) - math.pi
 
 
-# ── Circle-fit initializer (EKF_MODEL.md §7) ──
+# ── Drifting-circle initializer (EKF_MODEL.md §7) ──
 
-def _fit_circle(x: np.ndarray, y: np.ndarray):
-    """Kasa least-squares circle fit. Returns (cx, cy, radius)."""
-    A = np.column_stack([x, y, np.ones_like(x)])
-    b = x**2 + y**2
-    sol, *_ = np.linalg.lstsq(A, b, rcond=None)
-    d, e, f = sol
-    cx, cy = d / 2.0, e / 2.0
-    radius = math.sqrt(max(f + cx**2 + cy**2, 1e-6))
-    return cx, cy, radius
+def _fit_drifting_circle(x: np.ndarray, y: np.ndarray, t: np.ndarray):
+    """Least-squares fit of a circle whose centre moves at constant velocity:
+    p(t) = c + v*t + a*cos(omega*t) + b*sin(omega*t), with omega found by grid search.
+    Fits whose radius or airspeed (radius * omega) no paraglider would fly are only
+    used if there is no believable one.
 
-
-def _turn_direction(x: np.ndarray, y: np.ndarray, cx: float, cy: float) -> float:
-    """+1 for counterclockwise (increasing phi), -1 for clockwise."""
-    angles = np.arctan2(y - cy, x - cx)
-    diffs = np.diff(np.unwrap(angles))
-    return 1.0 if diffs.mean() >= 0 else -1.0
+    Returns (centre at t=0, velocity, radius, omega > 0, sigma). sigma is +1 for
+    counterclockwise, -1 for clockwise.
+    """
+    xy = np.column_stack([x, y])
+    # Faster rotation than half a turn per fix cannot be told apart from slower.
+    nyquist = math.pi / float(np.median(np.diff(t)))
+    low, high = _TURN_RATE_RANGE
+    best = None
+    for omega in np.arange(low, max(min(high, nyquist), low) + 1e-9, 0.0025):
+        A = np.column_stack([np.ones_like(t), t, np.cos(omega * t), np.sin(omega * t)])
+        coef, *_ = np.linalg.lstsq(A, xy, rcond=None)
+        residual = float(((A @ coef - xy) ** 2).sum())
+        radius = 0.5 * (math.hypot(*coef[2]) + math.hypot(*coef[3]))
+        believable = (_RADIUS_RANGE[0] <= radius <= _RADIUS_RANGE[1]
+                      and _AIRSPEED_RANGE[0] <= radius * omega <= _AIRSPEED_RANGE[1])
+        score = (not believable, residual)
+        if best is None or score < best[0]:
+            best = (score, float(omega), coef)
+    _, omega, (centre, velocity, cos_part, sin_part) = best
+    radius = 0.5 * (math.hypot(*cos_part) + math.hypot(*sin_part))
+    sigma = 1.0 if cos_part[0] * sin_part[1] - cos_part[1] * sin_part[0] >= 0 else -1.0
+    return centre, velocity, radius, omega, sigma
 
 
 def _init_state(x_local: np.ndarray, y_local: np.ndarray, alts: np.ndarray, times: np.ndarray):
-    """Fit a circle to the top of the segment. Returns (x0, P0, sigma)."""
+    """Fit the top of the segment. Returns (x0, P0, sigma, v_tan)."""
     n = len(x_local)
-    window = min(_INIT_WINDOW, n)
-    xi, yi = x_local[n - window:], y_local[n - window:]
+    start = int(np.searchsorted(times, times[-1] - _INIT_SECONDS))
+    start = max(0, min(start, n - _MIN_FIXES))
+    t = times[start:] - times[-1]
 
-    cx, cy, radius = _fit_circle(xi, yi)
-    sigma = _turn_direction(xi, yi, cx, cy)
-    phi0 = math.atan2(y_local[-1] - cy, x_local[-1] - cx)
+    centre, velocity, radius, omega, sigma = _fit_drifting_circle(
+        x_local[start:], y_local[start:], t)
+    radius = float(np.clip(radius, *_RADIUS_RANGE))
+    # The drift is fitted separately, so radius * turn rate is the air-relative speed.
+    v_tan = float(np.clip(radius * omega, *_AIRSPEED_RANGE))
 
-    dt_span = times[-1] - times[n - window]
-    climb0 = (alts[-1] - alts[n - window]) / dt_span if dt_span else 0.0
-    w0 = climb0 + W_SINK
+    climb0 = (alts[-1] - alts[start]) / -t[0] if t[0] else 0.0
 
     x0 = np.zeros(N_STATES)
-    x0[C_X], x0[C_Y] = cx, cy
-    x0[PHI] = phi0
+    x0[C_X], x0[C_Y] = centre
+    x0[S_X], x0[S_Y] = velocity / max(climb0, _MIN_INIT_CLIMB)
+    x0[PHI] = math.atan2(y_local[-1] - centre[1], x_local[-1] - centre[0])
     x0[R] = radius
-    x0[W] = w0
+    x0[W] = climb0 + W_SINK
     x0[H] = alts[-1]
 
     # Small on C, R, phi; larger on s, w (EKF_MODEL.md §7).
     P0 = np.diag([25.0, 25.0, 1.0, 1.0, 0.05, 25.0, 4.0, 4.0])
-    return x0, P0, sigma
+    return x0, P0, sigma, v_tan
 
 
 # ── Predict / update (EKF_MODEL.md §6) ──
 
-def _predict(x: np.ndarray, P: np.ndarray, dt: float, sigma: float):
+def _predict(x: np.ndarray, P: np.ndarray, dt: float, sigma: float, v_tan: float):
     climb = x[W] - W_SINK
     f = np.zeros(N_STATES)
     f[C_X] = x[S_X] * climb
     f[C_Y] = x[S_Y] * climb
-    f[PHI] = sigma * V_TAN / x[R]
+    f[PHI] = sigma * v_tan / x[R]
     f[H] = climb
 
     x_pred = x + f * dt
@@ -132,7 +154,7 @@ def _predict(x: np.ndarray, P: np.ndarray, dt: float, sigma: float):
     F[C_X, W] = x[S_X]
     F[C_Y, S_Y] = climb
     F[C_Y, W] = x[S_Y]
-    F[PHI, R] = -sigma * V_TAN / x[R]**2
+    F[PHI, R] = -sigma * v_tan / x[R]**2
     F[H, W] = 1.0
 
     Phi = np.eye(N_STATES) + F * dt
@@ -180,9 +202,9 @@ def _h2_jacobian(x: np.ndarray) -> np.ndarray:
     return H_mat
 
 
-def _step(x: np.ndarray, P: np.ndarray, dt: float, sigma: float,
+def _step(x: np.ndarray, P: np.ndarray, dt: float, sigma: float, v_tan: float,
           gps_z: np.ndarray, vario_z: float | None):
-    x, P = _predict(x, P, dt, sigma)
+    x, P = _predict(x, P, dt, sigma, v_tan)
     x, P = _update(x, P, gps_z, _h1_predict(x), _h1_jacobian(x), R1_MAT)
     if vario_z is not None:
         x, P = _update(x, P, np.array([vario_z]), _h2_predict(x), _h2_jacobian(x), R2_MAT)
@@ -191,7 +213,7 @@ def _step(x: np.ndarray, P: np.ndarray, dt: float, sigma: float,
 
 def _run_filter(x_local: np.ndarray, y_local: np.ndarray, alts: np.ndarray,
                  times: np.ndarray, pressure_alts: np.ndarray,
-                 x0: np.ndarray, P0: np.ndarray, sigma: float):
+                 x0: np.ndarray, P0: np.ndarray, sigma: float, v_tan: float):
     """Reverse-time run: top (index n-1) down to bottom (index 0)."""
     n = len(times)
     order = list(range(n - 1, -1, -1))
@@ -211,7 +233,7 @@ def _run_filter(x_local: np.ndarray, y_local: np.ndarray, alts: np.ndarray,
         vario_z = (float(pressure_alts[b]) - float(pressure_alts[a])) / dt if use_vario else None
         gps_z = np.array([x_local[b], y_local[b], alts[b]])
 
-        x, P = _step(x, P, dt, sigma, gps_z, vario_z)
+        x, P = _step(x, P, dt, sigma, v_tan, gps_z, vario_z)
         xs.append(x.copy())
         Ps.append(P.copy())
         heights.append(float(alts[b]))
@@ -334,8 +356,8 @@ def estimate_centerline_ekf(
 
     x_local, y_local, lon_ref, lat_ref, m_per_deg_lon, m_per_deg_lat = _to_local_xy(lons, lats)
 
-    x0, P0, sigma = _init_state(x_local, y_local, alts, ts)
-    xs, _Ps, heights = _run_filter(x_local, y_local, alts, ts, p_alts, x0, P0, sigma)
+    x0, P0, sigma, v_tan = _init_state(x_local, y_local, alts, ts)
+    xs, _Ps, heights = _run_filter(x_local, y_local, alts, ts, p_alts, x0, P0, sigma, v_tan)
 
     xs_arr = np.array(xs)
     heights_arr = np.array(heights)
@@ -390,8 +412,7 @@ def estimate_centerline_ekf(
     duration = float(ts[-1] - ts[0])
     avg_climb_rate = altitude_gain / duration if duration > 0 else 0.0
 
-    phi_unwrapped = np.unwrap(xs_arr[:, PHI])
-    n_turns = abs(phi_unwrapped[-1] - phi_unwrapped[0]) / (2 * math.pi)
+    n_turns = count_turns(x_local, y_local)
 
     drift_x = float(x_bottom[S_X] * altitude_gain)
     drift_y = float(x_bottom[S_Y] * altitude_gain)

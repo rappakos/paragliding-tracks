@@ -12,8 +12,7 @@ from app.services.thermal_ekf import (
     V_TAN,
     W_SINK,
     _find_ground_trigger,
-    _fit_circle,
-    _turn_direction,
+    _fit_drifting_circle,
     estimate_centerline_ekf,
 )
 
@@ -87,27 +86,41 @@ def _lonlat_dist_m(lon1, lat1, lon2, lat2, m_per_deg_lon, m_per_deg_lat):
     return math.hypot((lon1 - lon2) * m_per_deg_lon, (lat1 - lat2) * m_per_deg_lat)
 
 
-class TestCircleFit:
-    def test_recovers_exact_circle(self):
-        theta = np.linspace(0, 2 * np.pi, 40, endpoint=False)
-        cx_true, cy_true, r_true = 12.0, -7.0, 55.0
-        x = cx_true + r_true * np.cos(theta)
-        y = cy_true + r_true * np.sin(theta)
+class TestDriftingCircleFit:
+    @pytest.mark.parametrize("sigma", [1.0, -1.0])
+    @pytest.mark.parametrize("dt", [1.0, 4.0])
+    def test_recovers_drifting_circle(self, sigma, dt):
+        t = np.arange(-40.0, dt / 2, dt)
+        x = 12.0 + 4.0 * t + 30.0 * np.cos(sigma * 0.3 * t)
+        y = -7.0 - 1.0 * t + 30.0 * np.sin(sigma * 0.3 * t)
 
-        cx, cy, r = _fit_circle(x, y)
-        assert abs(cx - cx_true) < 1e-6
-        assert abs(cy - cy_true) < 1e-6
-        assert abs(r - r_true) < 1e-6
+        centre, velocity, radius, omega, direction = _fit_drifting_circle(x, y, t)
+        np.testing.assert_allclose(centre, [12.0, -7.0], atol=0.5)
+        np.testing.assert_allclose(velocity, [4.0, -1.0], atol=0.05)
+        assert radius == pytest.approx(30.0, abs=0.5)
+        assert omega == pytest.approx(0.3, abs=0.003)
+        assert direction == sigma
 
-    def test_turn_direction_ccw(self):
-        theta = np.linspace(0, 2 * np.pi, 40, endpoint=False)
-        x, y = 50 * np.cos(theta), 50 * np.sin(theta)
-        assert _turn_direction(x, y, 0.0, 0.0) == 1.0
 
-    def test_turn_direction_cw(self):
-        theta = np.linspace(0, 2 * np.pi, 40, endpoint=False)
-        x, y = 50 * np.cos(-theta), 50 * np.sin(-theta)
-        assert _turn_direction(x, y, 0.0, 0.0) == -1.0
+@pytest.mark.parametrize("airspeed", [8.0, 11.0])
+@pytest.mark.parametrize("drift", [0.0, 5.0])
+def test_keeps_track_in_drift_at_other_airspeeds(monkeypatch, airspeed, drift):
+    _use_flat_dem(monkeypatch, 100.0)
+    t = np.arange(200.0)
+    radius, climb = 30.0, 2.0
+    cx = drift * t
+    x = cx + radius * np.cos(airspeed / radius * t)
+    y = radius * np.sin(airspeed / radius * t)
+    m_lon = 111320.0 * math.cos(math.radians(51.9))
+    coords = [[9.5 + a / m_lon, 51.9 + b / 111320.0, 600.0 + climb * s] for a, b, s in zip(x, y, t)]
+
+    result = estimate_centerline_ekf(coords, list(t), [c[2] for c in coords], 0, len(t) - 1)
+
+    core = result["core_line"]["geometry"]["coordinates"]
+    for (lon, lat, _h), true_cx in zip(core[-len(t):], cx):
+        assert _lonlat_dist_m(lon, lat, 9.5 + true_cx / m_lon, 51.9, m_lon, 111320.0) < 5.0
+    assert result["n_turns"] == pytest.approx(airspeed / radius * t[-1] / (2 * math.pi), abs=0.3)
+    assert result["drift_speed"] == pytest.approx(drift, abs=0.2)
 
 
 class TestGroundTrigger:

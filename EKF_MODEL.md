@@ -10,7 +10,7 @@ stationary-plume assumption enters only through how the center advances with hei
 
 ## Status (2026-07-09)
 
-**Phase 1 implemented** in `app/services/thermal_ekf.py`: circle-fit init (§7),
+**Phase 1 implemented** in `app/services/thermal_ekf.py`: drifting-circle init (§7),
 H1 (GPS) + H2 (vario) updates (§5-6), reverse-time driver (§6), ground-trigger
 bisection (§8, without covariance propagation). Wired into
 `POST /igc/tracks/{id}/analyze` via `method: "ekf"` (`app/routers/igc.py`), with a
@@ -265,9 +265,23 @@ function run(track, x0, P0):
 
 ## 7. Initialization (top of track)
 
-Fit a circle to the last 1–2 turns:
-`(C_x, C_y)` = centroid, `R` = fitted radius, `φ` from the last fix,
-`σ` from turn direction; `h`, `w` from the top; `s = U(h)/w`.
+Fit a drifting circle to the last 40 s (at least 10 fixes):
+
+```
+p(t) = c + v·t + a·cos(ω·t) + b·sin(ω·t)
+```
+
+`ω` by grid search, the rest by linear least squares. Then `(C_x, C_y) = c` at the
+top, `R = |a| ≈ |b|`, `σ` from the sense of `(a, b)`, `φ` from the last fix, `h`, `w`
+from the top, and `s = v / climb`.
+
+`v_tan = R·ω` is fitted per segment and then held fixed; the 9 m/s in §3 is only a
+typical value. The earlier still-circle fit with `s = 0` and fixed `v_tan` lost the
+thermal in strong drift, or started with a radius about twice too large and fell out of
+phase with the pilot.
+
+The reported turn count comes from the ground-track heading, not from `φ`.
+
 Seed `P0` small on `C, R, φ`, larger on `s, w`.
 
 ## 8. Ground trigger

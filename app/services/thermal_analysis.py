@@ -16,6 +16,19 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
+def count_turns(x: np.ndarray, y: np.ndarray) -> float:
+    """Full circles flown, from the net change of ground-track heading.
+
+    Needs no assumed thermal centre. Turns in opposite directions cancel.
+    """
+    dx, dy = np.diff(x), np.diff(y)
+    moving = (dx != 0) | (dy != 0)  # a repeated position has no heading
+    if moving.sum() < 2:
+        return 0.0
+    heading = np.unwrap(np.arctan2(dy[moving], dx[moving]))
+    return float(abs(heading[-1] - heading[0]) / (2 * math.pi))
+
+
 def analyze_thermal_segment(
     coords: list[list[float]],
     times: list[float],
@@ -35,7 +48,7 @@ def analyze_thermal_segment(
             core_line: GeoJSON Feature (LineString) from ground to top
             avg_climb_rate: average climb rate in m/s
             altitude_gain: total altitude gained in m
-            n_turns: estimated number of full turns
+            n_turns: full turns, from the ground-track heading
             drift_bearing: drift direction in degrees (0=N, clockwise)
             drift_speed: drift speed in m/s (horizontal)
     """
@@ -131,20 +144,7 @@ def analyze_thermal_segment(
     duration = ts[-1] - ts[0]
     avg_climb_rate = altitude_gain / duration if duration > 0 else 0.0
 
-    # ── Number of turns ──
-    # Estimate by counting sign changes in the cross product of successive vectors
-    # relative to the regression center at each point
-    cx = np.polyval(coeff_x, alts)  # center x at each altitude
-    cy = np.polyval(coeff_y, alts)  # center y at each altitude
-    dx = x - cx  # relative position to core
-    dy = y - cy
-
-    # Angle from center
-    angles = np.arctan2(dy, dx)
-    # Unwrap to count total rotation
-    unwrapped = np.unwrap(angles)
-    total_rotation = abs(unwrapped[-1] - unwrapped[0])
-    n_turns = total_rotation / (2 * math.pi)
+    n_turns = count_turns(x, y)
 
     # ── Drift vector ──
     drift_x = x_top - x_bottom  # meters east

@@ -76,7 +76,7 @@ This gives:
 
 ### Extended Kalman Filter Model (Phase 1 implemented)
 
-Phase 1 (circle-fit init, GPS + vario updates, reverse-time run, DEM-bisection
+Phase 1 (drifting-circle init, GPS + vario updates, reverse-time run, DEM-bisection
 ground trigger) is implemented in `app/services/thermal_ekf.py` and selectable via
 `method: "ekf"` on the `/igc/tracks/{id}/analyze` endpoint (dropdown in the
 Analyze panel). See [Extended Kalman Filter](./EKF_MODEL.md) for the model and
