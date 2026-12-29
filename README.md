@@ -54,6 +54,12 @@ Environment variables (or `.env`):
 | `OPENTOPOGRAPHY_API_KEY` | – | Required for DEM download |
 | `OVERLAY_TTL` | `300` | Cache TTL for overlays (seconds) |
 | `DEM_RES_M` | `30` | DEM resolution in metres |
+| `FIXED_OWNER_TOKEN` | – | Single-user use only, see below |
+
+Tracks and bookmarks belong to a random ID that each browser keeps in its site data. Another
+browser, another address (`127.0.0.1` instead of `localhost`) or cleared site data starts empty.
+On your own computer, set `FIXED_OWNER_TOKEN` to any fixed text to always see the same data.
+Leave it empty on a server: with it set, every visitor sees and can change that data.
 
 ## Thermal Core Analysis
 

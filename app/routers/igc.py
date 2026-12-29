@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 from typing import Literal
 
-from fastapi import APIRouter, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from app.db import get_db
+from app.owner import owner_token
 from app.services.igc_analysis import parse_igc
 from app.services.thermal_analysis import analyze_thermal_segment
 from app.services.thermal_ekf import estimate_centerline_ekf
@@ -17,7 +18,7 @@ _MAX_FILE_SIZE = 5 * 1024 * 1024  # 5 MB
 
 
 @router.post("/upload")
-async def upload_igc(file: UploadFile, x_owner_token: str = Header(default="")):
+async def upload_igc(file: UploadFile, x_owner_token: str = Depends(owner_token)):
     """Upload and parse an IGC file. Stores processed track data in SQLite."""
     if not file.filename or not file.filename.lower().endswith(".igc"):
         raise HTTPException(status_code=400, detail="Only .igc files are accepted.")
@@ -81,7 +82,7 @@ async def upload_igc(file: UploadFile, x_owner_token: str = Header(default="")):
 
 
 @router.get("/tracks")
-async def list_tracks(x_owner_token: str = Header(default="")):
+async def list_tracks(x_owner_token: str = Depends(owner_token)):
     """List tracks belonging to this owner token."""
     with get_db() as conn:
         rows = conn.execute(
@@ -105,7 +106,7 @@ async def list_tracks(x_owner_token: str = Header(default="")):
 
 
 @router.get("/tracks/{track_id}")
-async def get_track(track_id: int, x_owner_token: str = Header(default="")):
+async def get_track(track_id: int, x_owner_token: str = Depends(owner_token)):
     """Get a single track with full GeoJSON (must match owner)."""
     with get_db() as conn:
         row = conn.execute(
@@ -129,7 +130,7 @@ async def get_track(track_id: int, x_owner_token: str = Header(default="")):
 
 
 @router.delete("/tracks/{track_id}")
-async def delete_track(track_id: int, x_owner_token: str = Header(default="")):
+async def delete_track(track_id: int, x_owner_token: str = Depends(owner_token)):
     """Delete a track (must match owner)."""
     with get_db() as conn:
         cur = conn.execute(
@@ -150,7 +151,7 @@ class AnalyzeRequest(BaseModel):
 
 
 @router.post("/tracks/{track_id}/analyze")
-async def analyze_track(track_id: int, body: AnalyzeRequest, x_owner_token: str = Header(default="")):
+async def analyze_track(track_id: int, body: AnalyzeRequest, x_owner_token: str = Depends(owner_token)):
     """Analyze a thermal segment of a track (linear regression or EKF core-position estimate)."""
     with get_db() as conn:
         row = conn.execute(

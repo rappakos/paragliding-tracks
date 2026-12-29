@@ -1,7 +1,9 @@
 from __future__ import annotations
-from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
+
 from typing import Tuple
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -27,6 +29,10 @@ class Settings(BaseSettings):
 
     # SQLite database path for IGC track storage
     db_path: str = "data/tracks.db"
+
+    # Single-user use: the owner of all tracks and bookmarks, whatever ID the browser sends.
+    # Leave empty on a shared server, or every visitor sees and can change the same data.
+    fixed_owner_token: str = ""
 
     def bbox_tuple(self) -> Tuple[float, float, float, float]:
         parts = [float(x) for x in self.default_bbox.split(",")]

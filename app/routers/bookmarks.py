@@ -6,10 +6,11 @@ from datetime import datetime, timezone
 from typing import Literal
 
 import anyio
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from app.db import get_db
+from app.owner import owner_token
 from app.services.dem_source import DemUnavailable
 from app.services.thermal_analysis import analyze_thermal_segment, thermal_cross_section
 from app.services.thermal_ekf import estimate_centerline_ekf
@@ -38,7 +39,7 @@ def _epoch_to_iso(epoch: float) -> str:
 
 
 @router.post("", status_code=201)
-async def create_bookmark(body: CreateBookmarkRequest, x_owner_token: str = Header(default="")):
+async def create_bookmark(body: CreateBookmarkRequest, x_owner_token: str = Depends(owner_token)):
     """Snapshot a thermal segment (fixes, timestamps, summary, wind) as a bookmark."""
     with get_db() as conn:
         track = conn.execute(
@@ -139,7 +140,7 @@ async def create_bookmark(body: CreateBookmarkRequest, x_owner_token: str = Head
 
 
 @router.get("")
-async def list_bookmarks(x_owner_token: str = Header(default="")):
+async def list_bookmarks(x_owner_token: str = Depends(owner_token)):
     """List bookmarks for this owner, newest first (grid data — no heavy columns)."""
     with get_db() as conn:
         rows = conn.execute(
@@ -168,7 +169,7 @@ async def list_bookmarks(x_owner_token: str = Header(default="")):
 
 
 @router.get("/climbs")
-def list_climbs(bbox: str, x_owner_token: str = Header(default="")):
+def list_climbs(bbox: str, x_owner_token: str = Depends(owner_token)):
     """Both fits of every bookmark inside bbox (W,S,E,N), for the main map.
 
     A fit is null when the segment is too short or flat, or has no terrain data."""
@@ -209,7 +210,7 @@ def list_climbs(bbox: str, x_owner_token: str = Header(default="")):
 
 
 @router.get("/{bookmark_id}")
-async def get_bookmark(bookmark_id: int, x_owner_token: str = Header(default="")):
+async def get_bookmark(bookmark_id: int, x_owner_token: str = Depends(owner_token)):
     """Full bookmark detail: fixes, recomputed analysis, cross-section, weather snapshot."""
     with get_db() as conn:
         row = conn.execute(
@@ -257,7 +258,7 @@ async def get_bookmark(bookmark_id: int, x_owner_token: str = Header(default="")
 
 
 @router.patch("/{bookmark_id}")
-async def rename_bookmark(bookmark_id: int, body: RenameBookmarkRequest, x_owner_token: str = Header(default="")):
+async def rename_bookmark(bookmark_id: int, body: RenameBookmarkRequest, x_owner_token: str = Depends(owner_token)):
     """Update a bookmark's custom name."""
     with get_db() as conn:
         cur = conn.execute(
@@ -273,7 +274,7 @@ async def rename_bookmark(bookmark_id: int, body: RenameBookmarkRequest, x_owner
 
 
 @router.delete("/{bookmark_id}")
-async def delete_bookmark(bookmark_id: int, x_owner_token: str = Header(default="")):
+async def delete_bookmark(bookmark_id: int, x_owner_token: str = Depends(owner_token)):
     """Delete a bookmark (must match owner)."""
     with get_db() as conn:
         cur = conn.execute(
