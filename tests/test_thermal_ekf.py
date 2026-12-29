@@ -178,6 +178,27 @@ def test_start_leads_to_the_true_centre(n, radius, drift, top_climb):
     assert np.median(errors) < 5.0
 
 
+def test_trigger_hardly_moves_when_the_segment_start_is_trimmed():
+    """Real circles are not round: the pilot shifts them by some metres every turn.
+    The line 200 m below the climb must not follow each of these shifts."""
+    t = np.arange(240.0)
+    alts = 600.0 + 1.5 * t
+    spreads, errors = [], []
+    for seed in range(5):
+        x, y = _circling(t, 3.0, noise=0.5, seed=seed)
+        turns = np.arange(0.0, 260.0, 20.0)
+        shift = np.random.default_rng(seed + 100).normal(0, 8.0, (2, len(turns)))
+        x, y = x + np.interp(t, turns, shift[0]), y + np.interp(t, turns, shift[1])
+        x0, P0, sigma, v_tan = _init_state(x, y, alts, t)
+        xs, _Ps, _h = _run_filter(x, y, alts, t, alts, x0, P0, sigma, v_tan)
+        # The filter ends at the bottom, so its last states are those of trimmed segments.
+        ends = np.array([s[:2] + s[2:4] * (400.0 - s[7]) for s in xs[-41::5]])
+        spreads.append(np.linalg.norm(ends - np.median(ends, axis=0), axis=1).max())
+        errors.append(np.linalg.norm(ends - [-400.0, 0.0], axis=1).max())  # drift / climb = 2
+    assert np.median(spreads) < 60.0
+    assert np.median(errors) < 80.0
+
+
 class TestGroundTrigger:
     def test_flat_terrain_bisection(self):
         flat_elev = 650.0

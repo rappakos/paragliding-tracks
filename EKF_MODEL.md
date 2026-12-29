@@ -113,8 +113,8 @@ x⁻      = x + f(x)·Δt
 P⁻      = Φ · P · Φᵀ + Q·|Δt|
 ```
 
-`Q = diag(q_C, q_C, q_s, q_s, q_φ, q_R, q_w, q_h)` — tune `q_s` (lean wander),
-`q_R`, `q_w` as the main knobs; keep `q_C`, `q_φ`, `q_h` small.
+`Q = diag(q_C, q_C, q_s, q_s, q_φ, q_R, q_w, q_h)`. The trigger depends mainly on `q_s`
+(lean wander) and `q_C` (centre wander), which have to be tuned together; see §9.
 
 > Reverse-time run: initialize at the **top** of the track (best-centered) and
 > integrate downward with `Δt < 0`, so `ḣ < 0`. Use `|Δt|` for the `Q` term.
@@ -302,3 +302,34 @@ find h_g such that  h_g = DEM( C_x(h_g), C_y(h_g) )
 
 Propagate the smoothed covariance through the extrapolation and the DEM
 interpolation → report the trigger as an uncertainty ellipse, not a point.
+
+## 9. Noise tuning (2026-12-29)
+
+`q_s = 1e-4` (was 0.01) and `q_C = 4` (was 0.01), from 13 bookmarked climbs of 10 flights
+(names starting with `simple`). Real circles are neither round nor steady: the filter
+misses the next fix by about 9 m, while GPS scatters by about 0.5 m from fix to fix. With a
+loose lean and a stiff centre those errors went into the lean and swung the trigger.
+
+`scripts/eval_ekf.py` scores noise settings on bookmarks, read-only and without terrain:
+
+- **trim spread**: how far the centre 200 m below the climb moves when 0-40 s are cut from
+  the start of the segment;
+- **hold-out error**: the filter stops 50-200 m above the lowest circle, and its line is
+  extended down to that circle's centre.
+
+| median, m | trim spread | 50 m | 100 m | 150 m | 200 m |
+|---|---|---|---|---|---|
+| linear fit | 20 | 49 | 71 | 92 | 103 |
+| EKF before | 281 | 36 | 52 | 117 | 148 |
+| EKF now | 49 | 21 | 48 | 64 | 86 |
+
+- The optimum is flat: `q_s` 1e-5 to 1e-3 with `q_C` 2 to 15 gives similar hold-out errors.
+- Tuned on nine flights and tested on the tenth, in turn, the trim spread fell by about 80 %
+  and the hold-out error by about 30 %, so this is not overfitting.
+- 4 of 46 hold-out errors grew by more than 25 m, 22 shrank by more than that.
+- `σ_vario = 1.0` and `σ_z = 1.5` would fit the data better (most of the vario error is real
+  climb variation within a circle), but neither these nor `q_φ` and `q_R` improved the
+  trigger, so they are unchanged.
+- Only simple climbs were used. A lean that changes strongly with height may need a larger
+  `q_s`.
+- Segments should end while still circling: straight flight at the top spoils the start (§7).

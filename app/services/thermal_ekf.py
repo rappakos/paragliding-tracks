@@ -28,9 +28,10 @@ N_STATES = 8
 V_TAN = 9.0    # typical air-relative tangential speed, m/s; fitted per segment
 W_SINK = 1.0   # air-relative sink rate, m/s
 
-# Process noise (diagonal of Q, scaled by |dt| each step). Tune q_s/q_R/q_w
-# first if the filter tracks too stiffly or too loosely.
-Q_DIAG = np.array([0.01, 0.01, 0.01, 0.01, 0.001, 0.05, 0.02, 0.001])
+# Process noise (diagonal of Q, scaled by |dt| each step). Lean and centre were tuned
+# together with scripts/eval_ekf.py (EKF_MODEL.md §9): a loose lean follows single
+# circles and swings the ground trigger, a stiff centre pushes those errors into it.
+Q_DIAG = np.array([4.0, 4.0, 1e-4, 1e-4, 0.001, 0.05, 0.02, 0.001])
 
 # Measurement noise
 SIGMA_XY = 5.0      # GPS horizontal accuracy, m
