@@ -185,17 +185,15 @@ async def get_bookmark(bookmark_id: int, x_owner_token: str = Header(default="")
     last = len(coords) - 1
 
     # Recompute on the stored subset (indices 0..N-1, NOT the original track indices)
-    analysis = None
-    linear_fit = None  # shown next to an EKF result for comparison
+    # Both fits, shown next to each other; "analysis" is the one the bookmark was saved with
+    linear_fit = None
+    ekf_fit = None
     cross_section = None
     method = row["method"] or "linreg"
     try:
-        if method == "ekf":
-            analysis = estimate_centerline_ekf(coords, times, fixes.get("pressure_alts"), 0, last)
-            linear_fit = analyze_thermal_segment(coords, times, 0, last)
-        else:
-            analysis = analyze_thermal_segment(coords, times, 0, last)
+        linear_fit = analyze_thermal_segment(coords, times, 0, last)
         cross_section = thermal_cross_section(coords, times, 0, last)
+        ekf_fit = estimate_centerline_ekf(coords, times, fixes.get("pressure_alts"), 0, last)
     except ValueError as e:
         logger.info("Bookmark %d analysis unavailable (%s)", bookmark_id, e)
 
@@ -209,8 +207,9 @@ async def get_bookmark(bookmark_id: int, x_owner_token: str = Header(default="")
         "created_at": row["created_at"],
         "method": method,
         "fixes": fixes,
-        "analysis": analysis,
+        "analysis": ekf_fit if method == "ekf" else linear_fit,
         "linear_fit": linear_fit,
+        "ekf_fit": ekf_fit,
         "cross_section": cross_section,
         "weather": json.loads(row["weather"]) if row["weather"] else None,
     }

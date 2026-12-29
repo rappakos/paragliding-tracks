@@ -366,7 +366,7 @@
       <span id="bm-title"></span>
     </div>
     <div class="bm-grid">
-      <div class="bm-cell"><span class="bm-cell-title">🗺️ Track segment</span><div id="bm-map"></div></div>
+      <div class="bm-cell"><span class="bm-cell-title">🗺️ Track segment · <span style="color:#7c3aed;">● EKF</span> · <span style="color:#0f766e;">● LinReg</span></span><div id="bm-map"></div></div>
       <div class="bm-cell"><span class="bm-cell-title">📈 Altitude h(t)</span><div id="bm-prof-chart"></div></div>
       <div class="bm-cell"><span class="bm-cell-title">📊 Analysis</span><div id="bm-stats"></div></div>
       <div class="bm-cell"><span class="bm-cell-title">📐 Cross-section (drift plane · <span style="color:#6b4423;">▰</span> terrain)</span><div id="bm-xsec-chart"></div></div>
@@ -1212,12 +1212,14 @@
       });
       detailMap.on("load", () => {
         addAnalysisLayers(detailMap);
+        detailMap.setPaintProperty("trigger-point-layer", "circle-color", "#7c3aed");
+        detailMap.setPaintProperty("trigger-point-layer", "circle-stroke-color", "#fff");
         detailMap.addSource("linear-line-source", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
         detailMap.addLayer({ id: "linear-line-layer", type: "line", source: "linear-line-source",
           paint: { "line-color": "#0f766e", "line-width": 2.5 } });
         detailMap.addSource("linear-trigger-source", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
         detailMap.addLayer({ id: "linear-trigger-layer", type: "circle", source: "linear-trigger-source",
-          paint: { "circle-radius": 6, "circle-color": "#0f766e", "circle-stroke-color": "#fff", "circle-stroke-width": 1.5 } });
+          paint: { "circle-radius": 7, "circle-color": "#0f766e", "circle-stroke-color": "#fff", "circle-stroke-width": 1.5 } });
         detailMap._ready = true;
       });
       return detailMap;
@@ -1296,9 +1298,9 @@
             ctx.lineWidth = 1.5;
             ctx.stroke();
           }
-          // Core / regression line — purple dashed, extended to ground
+          // Core / regression line — teal dashed like the linear fit on the map, extended to ground
           if (reg) {
-            ctx.strokeStyle = "#7c3aed";
+            ctx.strokeStyle = "#0f766e";
             ctx.lineWidth = 2;
             ctx.setLineDash([5, 3]);
             ctx.beginPath();
@@ -1337,17 +1339,18 @@
       const alts = coords.map((c) => c[2] || 0);
       const a = data.analysis;
 
-      // Linear fit, only sent when the bookmark's own method is EKF
+      // Both fits, whichever method the bookmark was saved with
       const lin = data.linear_fit;
+      const ekf = data.ekf_fit;
 
       // Panel 1 — map segment + core line + trigger point
       const m = ensureDetailMap();
       const drawSeg = () => {
         m.getSource("seg-source").setData({ type: "Feature", geometry: { type: "LineString", coordinates: coords } });
-        m.getSource("core-line-source").setData(a && a.core_line ? a.core_line : { type: "FeatureCollection", features: [] });
+        m.getSource("core-line-source").setData(ekf ? ekf.core_line : { type: "FeatureCollection", features: [] });
         m.getSource("trigger-point-source").setData(
-          a && a.trigger_point
-            ? { type: "Feature", geometry: { type: "Point", coordinates: a.trigger_point } }
+          ekf && ekf.trigger_point
+            ? { type: "Feature", geometry: { type: "Point", coordinates: ekf.trigger_point } }
             : { type: "FeatureCollection", features: [] }
         );
         m.getSource("linear-line-source").setData(lin ? lin.core_line : { type: "FeatureCollection", features: [] });
@@ -1357,7 +1360,8 @@
             : { type: "FeatureCollection", features: [] }
         );
         let minLon = Infinity, minLat = Infinity, maxLon = -Infinity, maxLat = -Infinity;
-        for (const c of coords) {
+        const triggers = [lin, ekf].filter((f) => f && f.trigger_point).map((f) => f.trigger_point);
+        for (const c of coords.concat(triggers)) {
           minLon = Math.min(minLon, c[0]); maxLon = Math.max(maxLon, c[0]);
           minLat = Math.min(minLat, c[1]); maxLat = Math.max(maxLat, c[1]);
         }
@@ -1378,15 +1382,20 @@
         rows.push(["Climb rate", a.avg_climb_rate.toFixed(2) + " m/s"]);
         rows.push(["Altitude gain", "+" + Math.round(a.altitude_gain) + " m"]);
         rows.push(["Turns", a.n_turns]);
-        rows.push(["Drift", a.drift_speed.toFixed(1) + " m/s @ " + Math.round(a.drift_bearing) + "°"]);
-        if (a.ground_elevation != null) rows.push(["Ground elev.", Math.round(a.ground_elevation) + " m"]);
       } else {
         rows.push(["Method", data.method === "ekf" ? "EKF" : "LinReg"]);
         rows.push(["Analysis", "unavailable (segment too short/flat)"]);
       }
-      if (lin) {
-        rows.push(["LinReg drift (teal)", lin.drift_speed.toFixed(1) + " m/s @ " + Math.round(lin.drift_bearing) + "°"]);
-        if (lin.ground_elevation != null) rows.push(["LinReg ground elev.", Math.round(lin.ground_elevation) + " m"]);
+      for (const [label, fit] of [["LinReg", lin], ["EKF", ekf]]) {
+        if (!fit) continue;
+        rows.push([label + " drift", fit.drift_speed.toFixed(1) + " m/s @ " + Math.round(fit.drift_bearing) + "°"]);
+        rows.push([label + " trigger", fit.trigger_point
+          ? `${fit.trigger_point[1].toFixed(5)}, ${fit.trigger_point[0].toFixed(5)} (${Math.round(fit.ground_elevation)} m)`
+          : "not found"]);
+      }
+      if (lin && ekf && lin.trigger_point && ekf.trigger_point) {
+        const apart = new maplibregl.LngLat(...lin.trigger_point).distanceTo(new maplibregl.LngLat(...ekf.trigger_point));
+        rows.push(["Triggers apart", Math.round(apart) + " m"]);
       }
       rows.push(["Duration", fmtDuration(times)]);
       rows.push(["Fixes", coords.length]);
