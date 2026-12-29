@@ -167,6 +167,47 @@ async def list_bookmarks(x_owner_token: str = Header(default="")):
     ]
 
 
+@router.get("/climbs")
+def list_climbs(bbox: str, x_owner_token: str = Header(default="")):
+    """Both fits of every bookmark inside bbox (W,S,E,N), for the main map.
+
+    A fit is null when the segment is too short or flat, or has no terrain data."""
+    try:
+        west, south, east, north = (float(v) for v in bbox.split(","))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="bbox must be W,S,E,N") from None
+    with get_db() as conn:
+        rows = conn.execute(
+            """SELECT id, name, start_time, avg_climb_rate, fixes
+               FROM bookmarks WHERE owner_token = ? ORDER BY start_time""",
+            (x_owner_token,),
+        ).fetchall()
+
+    climbs = []
+    for r in rows:
+        fixes = json.loads(r["fixes"])
+        coords, times = fixes["coords"], fixes["times"]
+        lon, lat = coords[len(coords) // 2][:2]
+        if not (west <= lon <= east and south <= lat <= north):
+            continue
+        last = len(coords) - 1
+        fits = {"linear_fit": None, "ekf_fit": None}
+        try:
+            fits["linear_fit"] = analyze_thermal_segment(coords, times, 0, last)
+            fits["ekf_fit"] = estimate_centerline_ekf(
+                coords, times, fixes.get("pressure_alts"), 0, last)
+        except (ValueError, DemUnavailable) as e:
+            logger.info("Bookmark %d left without a fit (%s)", r["id"], e)
+        climbs.append({
+            "id": r["id"],
+            "name": r["name"],
+            "start_time": r["start_time"],
+            "avg_climb_rate": r["avg_climb_rate"],
+            **fits,
+        })
+    return climbs
+
+
 @router.get("/{bookmark_id}")
 async def get_bookmark(bookmark_id: int, x_owner_token: str = Header(default="")):
     """Full bookmark detail: fixes, recomputed analysis, cross-section, weather snapshot."""

@@ -6,6 +6,7 @@ Fetches Copernicus GLO-30 data via OpenTopography, keeps in native WGS84 grid
 """
 from __future__ import annotations
 
+import glob
 import io
 import logging
 import os
@@ -14,6 +15,7 @@ from typing import Tuple
 import numpy as np
 import rasterio
 import rasterio.transform
+from rasterio.windows import Window, from_bounds
 
 from app.cache import dem_cache
 from app.config import settings
@@ -36,6 +38,29 @@ def _cache_path(bbox: BBox) -> str:
     os.makedirs(os.path.join(settings.cache_dir, "dem"), exist_ok=True)
     key = "_".join(f"{v:.4f}" for v in bbox)
     return os.path.join(settings.cache_dir, "dem", f"dem_{key}.tif")
+
+
+def _crop_from_larger_tile(bbox: BBox):
+    """The bbox cut out of a cached tile that covers it, e.g. a map region's. None if there is none."""
+    west, south, east, north = bbox
+    tol = 1e-6
+    for path in glob.glob(os.path.join(settings.cache_dir, "dem", "dem_*.tif")):
+        try:
+            w, s, e, n = (float(v) for v in os.path.basename(path)[4:-4].split("_"))
+        except ValueError:
+            continue
+        if not (w <= west + tol and s <= south + tol and e >= east - tol and n >= north - tol):
+            continue
+        try:
+            with rasterio.open(path) as ds:
+                window = from_bounds(west, south, east, north, ds.transform)
+                window = window.round_offsets().round_lengths(op="ceil")
+                window = window.intersection(Window(0, 0, ds.width, ds.height))
+                arr = ds.read(1, window=window)
+                return _clean(arr, ds.nodata), ds.window_transform(window), ds.crs
+        except (rasterio.errors.RasterioError, DemUnavailable):
+            logger.warning("Cannot use DEM file %s for %s", path, bbox)
+    return None
 
 
 def get_dem_array(bbox: BBox, res_m: int = 30) -> Tuple[np.ndarray, rasterio.transform.Affine, "rasterio.crs.CRS"]:
@@ -69,6 +94,10 @@ def get_dem_array(bbox: BBox, res_m: int = 30) -> Tuple[np.ndarray, rasterio.tra
             logger.warning("Discarding unusable DEM file %s", path)
             os.remove(path)
 
+    result = _crop_from_larger_tile(qbbox)
+    if result is not None:
+        return result
+
     logger.info("Fetching DEM for bbox %s …", qbbox)
     data = _fetch_opentopography(*bbox)
     result = _load_geotiff_bytes(data)  # validate before anything is cached
@@ -81,17 +110,22 @@ def get_dem_array(bbox: BBox, res_m: int = 30) -> Tuple[np.ndarray, rasterio.tra
 def _load_geotiff_bytes(data: bytes) -> Tuple[np.ndarray, rasterio.transform.Affine, "rasterio.crs.CRS"]:
     try:
         with rasterio.open(io.BytesIO(data)) as ds:
-            arr = ds.read(1).astype(np.float32)
-            nodata, transform, crs = ds.nodata, ds.transform, ds.crs
+            arr, nodata, transform, crs = ds.read(1), ds.nodata, ds.transform, ds.crs
     except rasterio.errors.RasterioError as exc:
         raise DemUnavailable("Terrain data unavailable: the download is not a GeoTIFF.") from exc
 
+    return _clean(arr, nodata), transform, crs
+
+
+def _clean(arr: np.ndarray, nodata: float | None) -> np.ndarray:
+    """float32 with nodata as 0. Raises DemUnavailable if nothing is left."""
+    arr = arr.astype(np.float32)
     if nodata is not None:
         arr[arr == nodata] = 0.0
     arr = np.nan_to_num(arr, nan=0.0)
     if not np.any(arr):
         raise DemUnavailable("Terrain data unavailable: the elevation tile is empty.")
-    return arr, transform, crs
+    return arr
 
 
 def _fetch_opentopography(west: float, south: float, east: float, north: float) -> bytes:

@@ -7,6 +7,8 @@ Thermal Trigger Visualizer for paragliding in the German flatlands (Weserberglan
 Interactive map overlay showing:
 - **Thermal driving** – sun-angle-weighted slope heating relative to flat terrain
 - **Wind exposure** – windward/lee classification based on terrain normals and forecast wind
+- **Climbs** – every bookmarked climb in the region with its core line and trigger point from the
+  linear fit and the EKF; clicking one sets the map to that climb's time, sun and wind
 
 Uses real Copernicus GLO-30 DEM data, pvlib solar position, and Open-Meteo wind forecasts.
 

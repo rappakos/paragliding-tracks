@@ -284,11 +284,18 @@
       <input type="range" id="opacity-wind" min="0" max="100" value="100" />
     </div>
 
+    <div class="toggle-row">
+      <input type="checkbox" id="toggle-climbs" checked />
+      <label for="toggle-climbs">★ Climbs</label>
+      <span id="climbs-info" style="font-size:11px;color:#888;"></span>
+    </div>
+
     <div style="font-size:10px;color:#666;margin-top:8px;line-height:1.5;">
       <b>Legend:</b><br/>
       Thermal: <span style="color:#f59e0b;">■</span> orange–magenta = strong slope heating<br/>
       Wind: <span style="color:#d4b200;">■</span> yellow = luv (windward), <span style="color:#3b82f6;">■</span> blue = lee<br/>
-      Analysis: <span style="color:#7c3aed;">┈┈</span> thermal core axis, <span style="color:#f59e0b;">●</span> trigger point
+      Analysis: <span style="color:#7c3aed;">┈┈</span> thermal core axis, <span style="color:#f59e0b;">●</span> trigger point<br/>
+      Climbs: <span style="color:#7c3aed;">●</span> EKF, <span style="color:#0f766e;">●</span> LinReg trigger. Click one to load its sun and wind.
     </div>
 
     <div id="status">Loading…</div>
@@ -414,7 +421,7 @@
     const API_BASE = window.location.pathname.replace(/\/[^/]*$/, "");  // auto-detect sub-path
 
     // ── Constants ─────────────────────────────────────────────────────────
-    const TRANSPARENT_1PX = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const TRANSPARENT_1PX = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==";
 
     // ── Regions ───────────────────────────────────────────────────────────
     const REGIONS = {
@@ -450,9 +457,8 @@
 
     // ── Datetime picker ───────────────────────────────────────────────────
     const dtPicker = document.getElementById("dt-picker");
-    function nowLocalISO() {
-      const d = new Date();
-      d.setSeconds(0, 0);
+    function nowLocalISO() { return localISO(new Date()); }
+    function localISO(d) {
       const pad = (n) => String(n).padStart(2, "0");
       return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
     }
@@ -484,7 +490,7 @@
       // Add thermal overlay source + layer
       map.addSource("thermal", {
         type: "image",
-        url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        url: TRANSPARENT_1PX,
         coordinates: getOverlayCoords(),
       });
       map.addLayer({ id: "thermal-layer", type: "raster", source: "thermal", paint: { "raster-opacity": 0.33 } });
@@ -492,10 +498,12 @@
       // Add wind overlay source + layer
       map.addSource("wind-overlay", {
         type: "image",
-        url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        url: TRANSPARENT_1PX,
         coordinates: getOverlayCoords(),
       });
       map.addLayer({ id: "wind-layer", type: "raster", source: "wind-overlay", paint: { "raster-opacity": 1.0 } });
+
+      addClimbLayers();
 
       // Add IGC track source + layer (GeoJSON line)
       map.addSource("track-source", {
@@ -587,6 +595,11 @@
       map.setPaintProperty("osm", "raster-opacity", e.target.value / 100);
     });
 
+    document.getElementById("toggle-climbs").addEventListener("change", (e) => {
+      for (const id of CLIMB_LAYERS) map.setLayoutProperty(id, "visibility", e.target.checked ? "visible" : "none");
+      if (!e.target.checked) selectClimb(null);
+    });
+
     // ── Region switch ─────────────────────────────────────────────────────
     const regionSelect = document.getElementById("region-select");
 
@@ -654,6 +667,7 @@
         ]);
 
         setStatus(`Updated ${new Date().toLocaleTimeString()}`);
+        loadClimbs();  // after the overlays: they load the region's terrain, which the climbs reuse
       } catch (err) {
         setStatus("Error: " + err.message);
         console.error(err);
@@ -1045,6 +1059,108 @@
 
     // ══ Bookmark feature ═══════════════════════════════════════════════════
 
+    // ── All climbs of the region on the main map, with both fits ──
+    const CLIMB_LAYERS = ["climb-lines", "climb-triggers"];
+    const CLIMB_FITS = { ekf_fit: ["EKF", "#7c3aed"], linear_fit: ["LinReg", "#0f766e"] };
+    let climbs = new Map();      // id -> climb
+    let climbsLoadedFor = null;  // region bbox
+    let climbsStale = false;     // a bookmark was added, renamed or deleted
+    let climbPopup = null;
+
+    function addClimbLayers() {
+      const empty = { type: "FeatureCollection", features: [] };
+      map.addSource("climb-lines", { type: "geojson", data: empty });
+      map.addLayer({ id: "climb-lines", type: "line", source: "climb-lines",
+        paint: { "line-color": ["get", "color"], "line-width": 2.5 } });
+      map.addSource("climb-triggers", { type: "geojson", data: empty });
+      map.addLayer({ id: "climb-triggers", type: "circle", source: "climb-triggers",
+        paint: { "circle-radius": 7, "circle-color": ["get", "color"],
+                 "circle-stroke-color": "#fff", "circle-stroke-width": 2 } });
+      map.on("click", (e) => {
+        const near = [[e.point.x - 5, e.point.y - 5], [e.point.x + 5, e.point.y + 5]];
+        const hit = map.queryRenderedFeatures(near, { layers: ["climb-triggers"] })[0]
+          || map.queryRenderedFeatures(near, { layers: ["climb-lines"] })[0];
+        if (hit) selectClimb(hit.properties.id, e.lngLat);
+      });
+      for (const id of CLIMB_LAYERS) {
+        map.on("mouseenter", id, () => { map.getCanvas().style.cursor = "pointer"; });
+        map.on("mouseleave", id, () => { map.getCanvas().style.cursor = ""; });
+      }
+    }
+
+    async function loadClimbs() {
+      const key = BBOX.join(",");
+      if (climbsLoadedFor === key && !climbsStale) return;
+      climbsLoadedFor = key;
+      climbsStale = false;
+      const info = document.getElementById("climbs-info");
+      info.textContent = "loading…";
+      let items;
+      try {
+        items = await fetchJSON(`/bookmarks/climbs?bbox=${key}`);
+      } catch (err) {
+        if (climbsLoadedFor === key) { climbsLoadedFor = null; info.textContent = "not loaded"; }
+        console.error(err);
+        return;
+      }
+      if (climbsLoadedFor !== key) return;  // region changed meanwhile
+      const lines = [], triggers = [];
+      for (const c of items) {
+        for (const [fit, [, color]] of Object.entries(CLIMB_FITS)) {
+          if (!c[fit]) continue;
+          const properties = { id: c.id, color };
+          lines.push({ type: "Feature", properties, geometry: c[fit].core_line.geometry });
+          if (c[fit].trigger_point) {
+            triggers.push({ type: "Feature", properties, geometry: { type: "Point", coordinates: c[fit].trigger_point } });
+          }
+        }
+      }
+      if (climbPopup) climbPopup.remove();
+      climbs = new Map(items.map((c) => [c.id, c]));
+      map.getSource("climb-lines").setData({ type: "FeatureCollection", features: lines });
+      map.getSource("climb-triggers").setData({ type: "FeatureCollection", features: triggers });
+      info.textContent = `${items.length} in this region`;
+    }
+
+    // Highlight one climb and set the map to its time, so the overlays show its sun and wind
+    function selectClimb(id, lngLat) {
+      if (climbPopup) climbPopup.remove();  // its close handler resets the opacity
+      const c = climbs.get(id);
+      if (!c) return;
+      const opacity = ["case", ["==", ["get", "id"], id], 1, 0.25];
+      map.setPaintProperty("climb-lines", "line-opacity", opacity);
+      map.setPaintProperty("climb-triggers", "circle-opacity", opacity);
+      map.setPaintProperty("climb-triggers", "circle-stroke-opacity", opacity);
+
+      const when = new Date(c.start_time);
+      const rows = [`<b>${escHtml(c.name || `Bookmark #${c.id}`)}</b>`, escHtml(when.toLocaleString())];
+      if (c.avg_climb_rate != null) rows.push(`Climb ${c.avg_climb_rate.toFixed(1)} m/s`);
+      for (const [fit, [label, color]] of Object.entries(CLIMB_FITS)) {
+        if (!c[fit]) continue;
+        const drift = `drift ${c[fit].drift_speed.toFixed(1)} m/s to ${Math.round(c[fit].drift_bearing)}°`;
+        rows.push(`<span style="color:${color};">●</span> ${label}: ${drift}${c[fit].trigger_point ? "" : ", no trigger found"}`);
+      }
+      rows.push(`<a href="#/bookmark/${c.id}">Open bookmark</a>`);
+      const popup = climbPopup = new maplibregl.Popup({ maxWidth: "280px", closeOnClick: true })
+        .setLngLat(lngLat).setHTML(rows.join("<br/>")).addTo(map);
+      // Move the map if the popup is behind the control panel (at the side on wide screens)
+      const box = popup.getElement().getBoundingClientRect();
+      const panel = document.getElementById("panel").getBoundingClientRect();
+      if (panel.left > box.width && box.right > panel.left && box.top < panel.bottom) {
+        map.panBy([box.right - panel.left + 10, 0]);
+      }
+      popup.on("close", () => {
+        if (climbPopup !== popup) return;
+        climbPopup = null;
+        map.setPaintProperty("climb-lines", "line-opacity", 1);
+        map.setPaintProperty("climb-triggers", "circle-opacity", 1);
+        map.setPaintProperty("climb-triggers", "circle-stroke-opacity", 1);
+      });
+
+      const value = localISO(when);
+      if (dtPicker.value !== value) { dtPicker.value = value; refreshAll(); }
+    }
+
     // ── Create bookmark from the current selection ──
     bookmarkBtn.addEventListener("click", async () => {
       if (!selectedRange || !currentTrackData) return;
@@ -1066,6 +1182,7 @@
           throw new Error(err.detail || `HTTP ${resp.status}`);
         }
         setStatus("Bookmark saved.");
+        climbsStale = true;
         location.hash = "#/bookmarks";
       } catch (err) {
         setStatus("Bookmark error: " + err.message);
@@ -1099,6 +1216,7 @@
       } else {
         teardownDetail();
         showView(null);
+        if (climbsStale) loadClimbs();
       }
     }
     window.addEventListener("hashchange", route);
@@ -1161,6 +1279,7 @@
           body: JSON.stringify({ name }),
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        climbsStale = true;
       } catch (e) {
         alert("Rename failed: " + e.message);
       }
@@ -1174,6 +1293,7 @@
           headers: { "X-Owner-Token": OWNER_TOKEN },
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        climbsStale = true;
         loadBookmarks();
       } catch (e) {
         alert("Delete failed: " + e.message);

@@ -4,6 +4,7 @@ from __future__ import annotations
 import httpx
 import numpy as np
 import pytest
+import rasterio
 from diskcache import Cache
 from rasterio.io import MemoryFile
 from rasterio.transform import from_bounds
@@ -62,3 +63,22 @@ def test_http_error_does_not_expose_key(monkeypatch):
         get_dem_array(BBOX)
     assert "not-a-real-key" not in str(info.value)
     assert info.value.__cause__ is None and info.value.__suppress_context__
+
+
+def test_area_inside_a_cached_tile_is_cut_out_of_it(tmp_path, monkeypatch):
+    values = np.arange(1, 101, dtype=np.float32).reshape(10, 10)  # 0.01 degree cells
+    (tmp_path / "dem").mkdir()
+    with rasterio.open(tmp_path / "dem" / "dem_10.0000_51.0000_10.1000_51.1000.tif", "w",
+                       driver="GTiff", height=10, width=10, count=1, dtype="float32",
+                       crs="EPSG:4326", transform=from_bounds(*BBOX, 10, 10)) as ds:
+        ds.write(values, 1)
+
+    def no_download(*a):
+        raise AssertionError("downloaded")
+
+    monkeypatch.setattr(dem_source, "_fetch_opentopography", no_download)
+    arr, transform, _crs = get_dem_array((10.02, 51.03, 10.05, 51.07))
+    np.testing.assert_array_equal(arr, values[3:7, 2:5])
+    assert (transform.c, transform.f) == pytest.approx((10.02, 51.07))
+    with pytest.raises(AssertionError, match="downloaded"):
+        get_dem_array((10.05, 51.05, 10.15, 51.08))  # sticks out of the tile
