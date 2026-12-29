@@ -18,6 +18,7 @@ import math
 
 import numpy as np
 
+from app.services.ground_trigger import locate_ground_trigger
 from app.services.thermal_analysis import count_turns
 
 # State vector index (EKF_MODEL.md §2): [C_x, C_y, s_x, s_y, phi, R, w, h]
@@ -50,12 +51,6 @@ _TURN_RATE_RANGE = (0.06, 0.7)     # rad/s: circle periods of about 9 to 105 s
 _RADIUS_RANGE = (10.0, 150.0)      # m
 _AIRSPEED_RANGE = (6.0, 14.0)      # m/s
 _MIN_INIT_CLIMB = 0.5              # m/s up or down, keeps the initial lean drift / climb finite
-
-# Ground trigger search below the lowest fix
-_MAX_DROP = 2000.0   # m
-_SEARCH_STEP = 25.0  # height step of the march down to the first terrain crossing, m
-_DEM_PAD = 0.02      # degrees around the segment and the search path
-_MAX_REACH = 0.1     # degrees the DEM bbox may extend beyond the segment
 
 
 # ── Local frame (matches thermal_analysis.py's convention) ──
@@ -262,82 +257,6 @@ def _run_filter(x_local: np.ndarray, y_local: np.ndarray, alts: np.ndarray,
     return xs, Ps, heights
 
 
-# ── Ground trigger (EKF_MODEL.md §8, without covariance propagation) ──
-
-def _sample_elevation(arr: np.ndarray, transform, lon: float, lat: float) -> float | None:
-    """Sample elevation from a pre-loaded DEM array at (lon, lat). None outside the tile."""
-    col, row = ~transform * (lon, lat)
-    if not (0 <= col <= arr.shape[1] and 0 <= row <= arr.shape[0]):
-        return None
-    row = min(int(round(row)), arr.shape[0] - 1)
-    col = min(int(round(col)), arr.shape[1] - 1)
-    elev = float(arr[row, col])
-    return elev if elev > 0 else None
-
-
-def _find_ground_trigger(cx_bottom: float, cy_bottom: float, s_x: float, s_y: float,
-                          h_bottom: float, lon_ref: float, lat_ref: float,
-                          m_per_deg_lon: float, m_per_deg_lat: float,
-                          arr: np.ndarray, transform,
-                          max_drop: float = _MAX_DROP, tol: float = 1.0, max_iter: int = 40):
-    """Extrapolate C(h) = C_bottom + s*(h - h_bottom) below h_bottom, march down to
-    the first point at or below terrain and bisect that step for h_g such that
-    h_g == DEM(C(h_g)). Returns (lon, lat, ground_elev) or None.
-
-    ``arr`` and ``transform`` are a pre-loaded DEM tile covering the search
-    path; pass the result of a single ``get_dem_array`` call from the caller."""
-
-    def center_at(h: float):
-        dh = h - h_bottom
-        x = cx_bottom + s_x * dh
-        y = cy_bottom + s_y * dh
-        return lon_ref + x / m_per_deg_lon, lat_ref + y / m_per_deg_lat
-
-    lon_hi, lat_hi = center_at(h_bottom)
-    elev_hi = _sample_elevation(arr, transform, lon_hi, lat_hi)
-    if elev_hi is None:
-        return None
-
-    if h_bottom <= elev_hi:
-        # Segment bottom is already at/below terrain — use it directly.
-        return lon_hi, lat_hi, float(elev_hi)
-
-    # March rather than test only the far end: a long line can cross a ridge and
-    # come out again, and the crossing nearest the climb is the one that counts.
-    lo, hi = None, h_bottom
-    for i in range(1, math.ceil(max_drop / _SEARCH_STEP) + 1):
-        h = h_bottom - min(i * _SEARCH_STEP, max_drop)
-        elev = _sample_elevation(arr, transform, *center_at(h))
-        if elev is None:
-            return None
-        if h <= elev:
-            lo = h
-            break
-        hi = h
-    if lo is None:
-        return None  # no terrain within max_drop
-
-    for _ in range(max_iter):
-        mid = 0.5 * (lo + hi)
-        lon_m, lat_m = center_at(mid)
-        elev_m = _sample_elevation(arr, transform, lon_m, lat_m)
-        if elev_m is None:
-            return None
-        g_mid = mid - elev_m
-        if abs(g_mid) < tol:
-            lo = hi = mid
-            break
-        if g_mid > 0:
-            hi = mid
-        else:
-            lo = mid
-
-    h_g = 0.5 * (lo + hi)
-    lon_g, lat_g = center_at(h_g)
-    elev_g = _sample_elevation(arr, transform, lon_g, lat_g)
-    return lon_g, lat_g, float(elev_g if elev_g is not None else h_g)
-
-
 # ── Public entry point ──
 
 def estimate_centerline_ekf(
@@ -388,27 +307,9 @@ def estimate_centerline_ekf(
 
     x_bottom, h_bottom = xs_arr[-1], heights_arr[-1]
 
-    # Fetch DEM once, covering the segment and the path the ground search follows.
-    from app.services.dem_source import get_dem_array
-
-    end_lon, end_lat = _from_local_xy(
-        x_bottom[C_X] - x_bottom[S_X] * _MAX_DROP, x_bottom[C_Y] - x_bottom[S_Y] * _MAX_DROP,
-        lon_ref, lat_ref, m_per_deg_lon, m_per_deg_lat,
-    )
-    west, east = float(lons.min()), float(lons.max())
-    south, north = float(lats.min()), float(lats.max())
-    bbox = (
-        min(west, max(float(end_lon), west - _MAX_REACH)) - _DEM_PAD,
-        min(south, max(float(end_lat), south - _MAX_REACH)) - _DEM_PAD,
-        max(east, min(float(end_lon), east + _MAX_REACH)) + _DEM_PAD,
-        max(north, min(float(end_lat), north + _MAX_REACH)) + _DEM_PAD,
-    )
-    dem_arr, dem_transform, _ = get_dem_array(bbox, res_m=30)
-
-    trigger = _find_ground_trigger(
+    trigger = locate_ground_trigger(
         x_bottom[C_X], x_bottom[C_Y], x_bottom[S_X], x_bottom[S_Y], h_bottom,
-        lon_ref, lat_ref, m_per_deg_lon, m_per_deg_lat,
-        dem_arr, dem_transform,
+        lon_ref, lat_ref, m_per_deg_lon, m_per_deg_lat, lons, lats,
     )
 
     core_coords = []

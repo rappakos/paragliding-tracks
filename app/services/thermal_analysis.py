@@ -13,6 +13,8 @@ import math
 
 import numpy as np
 
+from app.services.ground_trigger import locate_ground_trigger
+
 logger = logging.getLogger(__name__)
 
 
@@ -108,27 +110,13 @@ def analyze_thermal_segment(
     lon_top = lon_ref + x_top / m_per_deg_lon
     lat_top = lat_ref + y_top / m_per_deg_lat
 
-    # Extrapolate core line to ground level using DEM.
-    # Fetch once for the whole segment bbox so repeated analyses reuse the cache.
-    from app.services.dem_source import get_dem_array
-
-    _pad = 0.02
-    _seg_bbox = (
-        float(lons.min()) - _pad, float(lats.min()) - _pad,
-        float(lons.max()) + _pad, float(lats.max()) + _pad,
+    # Extend the line down to where it meets the terrain
+    trigger = locate_ground_trigger(
+        x_bottom, y_bottom, coeff_x[0], coeff_y[0], float(alt_min),
+        lon_ref, lat_ref, m_per_deg_lon, m_per_deg_lat, lons, lats,
     )
-    _dem_arr, _dem_transform, _ = get_dem_array(_seg_bbox, res_m=30)
-    ground_elevation = _sample_elevation(_dem_arr, _dem_transform,
-                                         float(lon_bottom), float(lat_bottom))
-    if ground_elevation is not None and ground_elevation < alt_min:
-        # Extrapolate the regression line down to ground level
-        x_ground = np.polyval(coeff_x, ground_elevation)
-        y_ground = np.polyval(coeff_y, ground_elevation)
-        lon_ground = lon_ref + x_ground / m_per_deg_lon
-        lat_ground = lat_ref + y_ground / m_per_deg_lat
-    else:
-        # Fallback: use bottom of track segment
-        lon_ground, lat_ground, ground_elevation = lon_bottom, lat_bottom, float(alt_min)
+    # Fallback: use bottom of track segment
+    lon_ground, lat_ground, ground_elevation = trigger or (lon_bottom, lat_bottom, float(alt_min))
 
     # Core line GeoJSON (from ground to top)
     core_line = {
@@ -203,7 +191,7 @@ def thermal_cross_section(
                the regression bottom
             alt: per-fix altitude (m)
             regression: {"s": [...], "alt": [...]} core line, extended down to
-               the DEM ground beneath the core bottom when terrain is available
+               where it meets the terrain, when terrain is available
             ground: {"s": [...], "alt": [...]} DEM terrain profile sampled along
                the transect, or None if unavailable
             drift_unit: [u_x, u_y] horizontal drift unit vector
@@ -259,16 +247,18 @@ def thermal_cross_section(
         u_x, u_y, s_bottom, s_fix_lo, s_fix_hi,
     )
 
-    # Core line in the plane; extend it down to the DEM ground beneath the
-    # core bottom (s=0), consistent with the trigger point in analyze_thermal_segment.
+    # Core line in the plane, extended down to the trigger point of analyze_thermal_segment.
     reg_s = [0.0, float(s_top - s_bottom)]
     reg_alt = [alt_min, alt_max]
-    if ground is not None and alt_max > alt_min:
-        g0 = float(np.interp(0.0, ground["s"], ground["alt"]))
-        if g0 < alt_min:
+    if ground is not None:
+        trigger = locate_ground_trigger(
+            np.polyval(coeff_x, alt_min), np.polyval(coeff_y, alt_min), a_x, a_y, alt_min,
+            lon_ref, lat_ref, m_per_deg_lon, m_per_deg_lat, lons, lats,
+        )
+        if trigger is not None and trigger[2] < alt_min:
             slope = (reg_s[1] - reg_s[0]) / (alt_max - alt_min)  # d s / d alt
-            reg_s = [slope * (g0 - alt_min), reg_s[1]]
-            reg_alt = [g0, alt_max]
+            reg_s = [slope * (trigger[2] - alt_min), reg_s[1]]
+            reg_alt = [trigger[2], alt_max]
             # Re-sample terrain across the full plot width so the ground spans
             # the whole x-axis (including the ground-extended core line).
             plot_lo = min(s_fix_lo, reg_s[0], reg_s[1])
@@ -346,13 +336,3 @@ def _ground_profile(
     except Exception as exc:
         logger.warning("Ground profile sampling failed: %s", exc)
         return None
-
-
-def _sample_elevation(arr: np.ndarray, transform, lon: float, lat: float) -> float | None:
-    """Sample elevation from a pre-loaded DEM array at (lon, lat)."""
-    col, row = ~transform * (lon, lat)
-    row, col = int(round(row)), int(round(col))
-    row = max(0, min(row, arr.shape[0] - 1))
-    col = max(0, min(col, arr.shape[1] - 1))
-    elev = float(arr[row, col])
-    return elev if elev > 0 else None

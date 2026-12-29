@@ -8,11 +8,15 @@ import pytest
 from rasterio.transform import from_bounds
 
 from app.services import dem_source
-from app.services.thermal_analysis import count_turns
+from app.services.ground_trigger import find_ground_trigger
+from app.services.thermal_analysis import (
+    analyze_thermal_segment,
+    count_turns,
+    thermal_cross_section,
+)
 from app.services.thermal_ekf import (
     V_TAN,
     W_SINK,
-    _find_ground_trigger,
     _fit_drifting_circle,
     _init_state,
     _run_filter,
@@ -204,7 +208,7 @@ class TestGroundTrigger:
         flat_elev = 650.0
         arr, transform = _flat_dem(flat_elev)
 
-        lon, lat, elev = _find_ground_trigger(
+        lon, lat, elev = find_ground_trigger(
             cx_bottom=0.0, cy_bottom=0.0, s_x=0.3, s_y=-0.1, h_bottom=800.0,
             lon_ref=9.5, lat_ref=51.9, m_per_deg_lon=68000.0, m_per_deg_lat=111320.0,
             arr=arr, transform=transform,
@@ -219,7 +223,7 @@ class TestGroundTrigger:
 
     def test_no_dem_coverage_returns_none(self):
         arr, transform = _flat_dem(0.0)  # 0 is the DEM loader's nodata fill
-        result = _find_ground_trigger(
+        result = find_ground_trigger(
             cx_bottom=0.0, cy_bottom=0.0, s_x=0.0, s_y=0.0, h_bottom=800.0,
             lon_ref=9.5, lat_ref=51.9, m_per_deg_lon=68000.0, m_per_deg_lat=111320.0,
             arr=arr, transform=transform,
@@ -229,7 +233,7 @@ class TestGroundTrigger:
     def test_terrain_never_reached_returns_none(self):
         # Terrain sits below the segment bottom minus max_drop everywhere.
         arr, transform = _flat_dem(650.0)
-        result = _find_ground_trigger(
+        result = find_ground_trigger(
             cx_bottom=0.0, cy_bottom=0.0, s_x=0.0, s_y=0.0, h_bottom=2000.0,
             lon_ref=9.5, lat_ref=51.9, m_per_deg_lon=68000.0, m_per_deg_lat=111320.0,
             arr=arr, transform=transform, max_drop=800.0,
@@ -306,7 +310,7 @@ def _flat_tile(ground: float):
 @pytest.mark.parametrize("drop", [300.0, 850.0, 1800.0])
 def test_ground_trigger_reaches_deep_terrain(drop):
     arr, transform = _flat_tile(200.0)
-    result = _find_ground_trigger(0, 0, 0.5, 0.0, 200.0 + drop, 10.0, 51.0, 70000.0, 111320.0,
+    result = find_ground_trigger(0, 0, 0.5, 0.0, 200.0 + drop, 10.0, 51.0, 70000.0, 111320.0,
                                   arr, transform)
     assert result is not None
     lon, _lat, elev = result
@@ -316,5 +320,23 @@ def test_ground_trigger_reaches_deep_terrain(drop):
 
 def test_ground_trigger_none_when_line_leaves_tile():
     arr, transform = _flat_tile(200.0)
-    assert _find_ground_trigger(0, 0, 10.0, 0.0, 1800.0, 10.0, 51.0, 70000.0, 111320.0,
+    assert find_ground_trigger(0, 0, 10.0, 0.0, 1800.0, 10.0, 51.0, 70000.0, 111320.0,
                                 arr, transform) is None
+
+
+def test_linear_trigger_is_where_the_line_meets_sloping_terrain(monkeypatch):
+    """The ground falls away below the line, so its height under the climb is no guide."""
+    coords, times, _p, truth = _make_synthetic_thermal(radius=20.0, s_x=1.0, s_y=0.0)
+    lon0, m_lon = truth["lon_ref0"], truth["m_per_deg_lon"]
+    transform = from_bounds(9.4, 51.8, 9.6, 52.0, 1000, 1000)
+    x = (9.4 + 0.2 * np.arange(1000) / 1000 - lon0) * m_lon
+    arr = np.tile(np.clip(600.0 + 0.5 * x, 1.0, None), (1000, 1))
+    monkeypatch.setattr(dem_source, "get_dem_array", lambda bbox, res_m=30: (arr, transform, None))
+
+    result = analyze_thermal_segment(coords, times, 0, len(coords) - 1)
+    # Line: h = 800 + x, ground: h = 600 + x / 2, so they meet at x = -400, h = 400.
+    assert result["ground_elevation"] == pytest.approx(400.0, abs=15.0)
+    assert (result["trigger_point"][0] - lon0) * m_lon == pytest.approx(-400.0, abs=20.0)
+
+    section = thermal_cross_section(coords, times, 0, len(coords) - 1)
+    assert section["regression"]["alt"][0] == result["ground_elevation"]
